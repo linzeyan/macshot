@@ -207,49 +207,55 @@ public sealed class ScrollStitcher
             return null;
         }
 
-        var bestScore = double.MaxValue;
-        var bestRow = -1;
+        // A total to beat rather than a score, starting at the worst one that would be taken
+        // for a match. Nearly every candidate is a different part of the page and passes it
+        // within a row or two, and reading the other twenty-two only to learn how much worse
+        // it is was what made a step on a 4K window a tenth of a second.
+        var samples = BandHeight * ((Width + SampleStride - 1) / SampleStride) * 3;
+        var toBeat = (long)Math.Floor(MatchThreshold * samples) + 1;
+        int? bestRow = null;
         for (var candidate = highest; candidate >= lowest; candidate--)
         {
-            var score = ScoreAt(framePixels, candidate);
-            if (score < bestScore)
+            if (DifferenceAt(framePixels, candidate, toBeat) is { } total)
             {
-                bestScore = score;
+                toBeat = total;
                 bestRow = candidate;
             }
         }
 
-        return bestScore <= MatchThreshold ? bestRow : null;
+        return bestRow;
     }
 
     /// <summary>
-    /// Mean absolute channel difference between the frame's top band and the stitched
-    /// rows starting at <paramref name="stitchedRow"/>.
+    /// The absolute channel differences between the frame's top band and the stitched rows
+    /// starting at <paramref name="stitchedRow"/>, added up, or null as soon as they reach
+    /// <paramref name="toBeat"/>.
     /// </summary>
-    private double ScoreAt(ReadOnlySpan<byte> framePixels, int stitchedRow)
+    private long? DifferenceAt(ReadOnlySpan<byte> framePixels, int stitchedRow, long toBeat)
     {
         var stride = Width * 4;
         var total = 0L;
-        var samples = 0;
 
         for (var row = 0; row < BandHeight; row++)
         {
             var frameRow = framePixels.Slice(row * stride, stride);
-            var reference = _rows[stitchedRow + row];
-            for (var x = 0; x < Width; x += SampleStride)
+            var reference = _rows[stitchedRow + row].AsSpan(0, stride);
+            for (var offset = 0; offset < frameRow.Length; offset += SampleStride * 4)
             {
-                var offset = x * 4;
-
                 // Alpha is skipped: the capture backend leaves it undefined, so
                 // including it would be comparing noise.
                 total += Math.Abs(frameRow[offset] - reference[offset]);
                 total += Math.Abs(frameRow[offset + 1] - reference[offset + 1]);
                 total += Math.Abs(frameRow[offset + 2] - reference[offset + 2]);
-                samples += 3;
+            }
+
+            if (total >= toBeat)
+            {
+                return null;
             }
         }
 
-        return samples == 0 ? double.MaxValue : (double)total / samples;
+        return total;
     }
 
     /// <summary>

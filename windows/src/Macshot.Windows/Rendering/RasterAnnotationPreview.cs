@@ -31,8 +31,8 @@ namespace Macshot.Windows.Rendering;
 public sealed class RasterAnnotationPreview
 {
     private readonly CaptureRegion _region;
-    private readonly CapturedFrame _baseFrame;
-    private readonly byte[] _baseline;
+    private CapturedFrame _baseFrame;
+    private readonly AnnotationLayers _layers;
     private readonly byte[] _pixels;
     private readonly WriteableBitmap _bitmap;
     private readonly Canvas _layer;
@@ -50,8 +50,12 @@ public sealed class RasterAnnotationPreview
 
         _region = region;
         _baseFrame = selection;
-        _baseline = MakeOpaque(selection.BgraPixels);
-        _pixels = new byte[_baseline.Length];
+        _layers = new AnnotationLayers(
+            selection.Width,
+            selection.Height,
+            MakeOpaque(selection.BgraPixels),
+            new CapturePoint(region.X, region.Y));
+        _pixels = new byte[selection.BgraPixels.Length];
         _bitmap = new WriteableBitmap(selection.Width, selection.Height);
 
         _layer = layer;
@@ -66,15 +70,42 @@ public sealed class RasterAnnotationPreview
         };
 
         _image = image;
-        var topLeft = placement.ToLayout(new CapturePoint(region.X, region.Y));
-        var bottomRight = placement.ToLayout(new CapturePoint(region.Right, region.Bottom));
-        Canvas.SetLeft(image, topLeft.X);
-        Canvas.SetTop(image, topLeft.Y);
-        image.Width = Math.Max(0, bottomRight.X - topLeft.X);
-        image.Height = Math.Max(0, bottomRight.Y - topLeft.Y);
+        Place(placement);
         layer.Children.Add(image);
+    }
 
-        Render([]);
+    private void Place(IFramePlacement placement)
+    {
+        var topLeft = placement.ToLayout(new CapturePoint(_region.X, _region.Y));
+        var bottomRight = placement.ToLayout(new CapturePoint(_region.Right, _region.Bottom));
+        Canvas.SetLeft(_image, topLeft.X);
+        Canvas.SetTop(_image, topLeft.Y);
+        _image.Width = Math.Max(0, bottomRight.X - topLeft.X);
+        _image.Height = Math.Max(0, bottomRight.Y - topLeft.Y);
+    }
+
+    /// <summary>
+    /// Goes on with other pixels for the same region, when that is what these are.
+    /// </summary>
+    /// <remarks>
+    /// An Adjust slider asks for this as often as it moves. Everything here but the pixels
+    /// stays right, and at 4K building it again was 100MB and a new bitmap a step.
+    /// </remarks>
+    /// <returns>False when the region is another one and a new preview has to be built.</returns>
+    public bool TryReplace(CapturedFrame selection, CaptureRegion region, IFramePlacement placement)
+    {
+        ArgumentNullException.ThrowIfNull(selection);
+        ArgumentNullException.ThrowIfNull(placement);
+
+        if (region != _region || selection.Width != _baseFrame.Width || selection.Height != _baseFrame.Height)
+        {
+            return false;
+        }
+
+        _baseFrame = selection;
+        _layers.Rebase(MakeOpaque(selection.BgraPixels));
+        Place(placement);
+        return true;
     }
 
     /// <summary>
@@ -103,8 +134,8 @@ public sealed class RasterAnnotationPreview
     /// The marks in the archived image's own coordinates, ready to be put beside it.
     /// </summary>
     /// <remarks>
-    /// The shift is the one <see cref="Render"/> does, for the same reason and from the
-    /// same place: annotations are held against the whole virtual desktop, and what is
+    /// The shift is the one <see cref="AnnotationLayers"/> does, for the same reason and from
+    /// the same place: annotations are held against the whole virtual desktop, and what is
     /// archived is the crop. Doing it here rather than at the call site is what keeps
     /// the two from drifting — a mark archived at desktop coordinates would reopen
     /// somewhere off the edge of the picture.
@@ -128,16 +159,15 @@ public sealed class RasterAnnotationPreview
     /// </remarks>
     public void Detach() => _layer.Children.Remove(_image);
 
-    /// <summary>Redraws from the untouched selection, so nothing accumulates between frames.</summary>
+    /// <summary>
+    /// Redraws the selection with these marks on it. Not called until there is a first set
+    /// of them, so <see cref="AnnotationCanvasView.Present"/> does right after building this.
+    /// </summary>
     public void Render(IEnumerable<Annotation> annotations)
     {
         ArgumentNullException.ThrowIfNull(annotations);
 
-        // Annotations are stored against the whole virtual desktop; the preview is
-        // the crop, so they move with its origin. This is the same shift the export
-        // used to do, now done once for both.
-        var moved = annotations.Select(annotation => annotation.Translate(-_region.X, -_region.Y));
-        AnnotationRasterizer.RenderInto(_baseFrame.Width, _baseFrame.Height, _baseline, _pixels, moved);
+        _layers.RenderInto(_pixels, annotations);
 
         using var stream = _bitmap.PixelBuffer.AsStream();
         stream.Write(_pixels, 0, _pixels.Length);
@@ -149,10 +179,22 @@ public sealed class RasterAnnotationPreview
     /// always premultiplied BGRA — it has no "ignore alpha" mode like the encoder
     /// does. Left alone, a screenshot whose alpha happened to be zero would preview
     /// as nothing at all. Forcing it once on the baseline also gives annotations
-    /// blended on top an opaque destination.
+    /// blended on top an opaque destination. A capture that is opaque already is used as
+    /// it is: nothing writes to the baseline, and a copy of it is another screen.
     /// </summary>
     private static byte[] MakeOpaque(byte[] bgraPixels)
     {
+        var translucent = 3;
+        while (translucent < bgraPixels.Length && bgraPixels[translucent] == byte.MaxValue)
+        {
+            translucent += 4;
+        }
+
+        if (translucent >= bgraPixels.Length)
+        {
+            return bgraPixels;
+        }
+
         var opaque = (byte[])bgraPixels.Clone();
         for (var index = 3; index < opaque.Length; index += 4)
         {

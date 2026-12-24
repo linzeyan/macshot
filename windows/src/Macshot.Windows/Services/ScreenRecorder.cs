@@ -573,10 +573,20 @@ public sealed class ScreenRecorder : IDisposable
         using var held = Holding(frames);
         using var output = await OpenForWritingAsync(path);
 
-        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.GifEncoderId, output);
-        await SetLoopingAsync(encoder);
+        // Made off this thread, which is a window's: a GIF is written in blocks of 255 bytes,
+        // and the encoder comes back to the thread it was made on for each of them.
+        var encoder = await Task.Run(async () =>
+        {
+            var made = await BitmapEncoder.CreateAsync(BitmapEncoder.GifEncoderId, output);
+            await SetLoopingAsync(made);
+            return made;
+        });
 
         frames.Start();
+
+        // The screen as it was copied, before it is scaled down: thirteen megabytes on the VM's
+        // display and one per frame, so it is handed round rather than made each time.
+        byte[]? surface = null;
 
         var previous = seed;
         var written = 0;
@@ -593,7 +603,7 @@ public sealed class ScreenRecorder : IDisposable
             if (await frames.NextAsync(plan.FrameInterval) is { } timed)
             {
                 kept++;
-                current = await ToGifFrameAsync(timed, plan, crop, follow);
+                (current, surface) = await ToGifFrameAsync(timed, plan, crop, follow, surface);
             }
             else if (frames.IsFinished)
             {
@@ -1407,11 +1417,16 @@ public sealed class ScreenRecorder : IDisposable
     /// Copies one captured frame down to the CPU, cuts the recorded rectangle out of it
     /// if there is one, and shrinks it to the size the GIF is being written at.
     /// </summary>
-    private static async Task<GifFrame> ToGifFrameAsync(
+    /// <returns>
+    /// The frame, and the buffer the screen was copied into for the next one to use — or
+    /// null when a recording at its own size keeps that buffer as its frame.
+    /// </returns>
+    private static async Task<(GifFrame Frame, byte[]? Surface)> ToGifFrameAsync(
         TimedFrame timed,
         GifRecordingPlan plan,
         RecordedArea? crop,
-        WindowRecordingArea? follow)
+        WindowRecordingArea? follow,
+        byte[]? surface)
     {
         using (timed.Frame)
         {
@@ -1420,9 +1435,11 @@ public sealed class ScreenRecorder : IDisposable
             var content = timed.Frame.ContentSize;
             using var bitmap = await SoftwareBitmap.CreateCopyFromSurfaceAsync(timed.Frame.Surface);
 
-            var pixels = new byte[checked(bitmap.PixelWidth * bitmap.PixelHeight * 4)];
-            bitmap.CopyToBuffer(pixels.AsBuffer());
+            var size = checked(bitmap.PixelWidth * bitmap.PixelHeight * 4);
+            var copied = surface?.Length == size ? surface : new byte[size];
+            bitmap.CopyToBuffer(copied.AsBuffer());
 
+            var pixels = copied;
             var width = bitmap.PixelWidth;
             var height = bitmap.PixelHeight;
             if (follow is { } area)
@@ -1436,9 +1453,10 @@ public sealed class ScreenRecorder : IDisposable
                 (width, height, pixels) = FrameTransforms.Crop(width, height, pixels, cropper.AsRegion);
             }
 
-            return new GifFrame(
-                FrameScaler.Downscale(pixels, width, height, plan.Width, plan.Height),
-                timed.Timestamp);
+            var scaled = FrameScaler.Downscale(pixels, width, height, plan.Width, plan.Height);
+            return (
+                new GifFrame(scaled, timed.Timestamp),
+                ReferenceEquals(scaled, copied) ? null : copied);
         }
     }
 

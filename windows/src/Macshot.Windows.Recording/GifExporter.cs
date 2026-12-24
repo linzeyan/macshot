@@ -1,7 +1,7 @@
 using Macshot.Windows.Core.Capture;
+using Macshot.Windows.Core.Imaging;
 using Windows.Foundation;
 using Windows.Graphics.Imaging;
-using Windows.Media.Editing;
 using Windows.Storage;
 using Windows.Storage.Streams;
 
@@ -22,20 +22,20 @@ public sealed record GifExportResult(int Frames, bool Truncated);
 /// <para>
 /// The video editor's GIF export. <c>ScreenRecorder</c> writes a GIF while the screen is
 /// being recorded, from frames Windows hands it; this one starts from a file that already
-/// exists, which means seeking to each moment and asking the platform for the frame there.
-/// </para>
-/// <para>
-/// Frame by frame through <see cref="MediaComposition.GetThumbnailAsync"/> rather than in
-/// one batch through its plural counterpart, whose result is every thumbnail concatenated
-/// into a single stream with nothing but each bitmap's own header to say where the next
-/// begins. Slower, and the only version that cannot silently mis-split.
+/// exists, and reads it through <see cref="RecordingFrames"/>.
 /// </para>
 /// </remarks>
 public static class GifExporter
 {
     private const float Dpi = 96f;
 
-    public static async Task<GifExportResult> WriteAsync(
+    /// <remarks>
+    /// All of it off the calling thread, which is the editor's window: a GIF is written in
+    /// blocks of 255 bytes, and an encoder made on a window's thread goes back through that
+    /// thread for every one. On the VM (4 cores) 112 frames of 2038x1588 took 175 seconds
+    /// from the editor and 29 from here.
+    /// </remarks>
+    public static Task<GifExportResult> WriteAsync(
         StorageFile source,
         StorageFile destination,
         VideoTrim trim,
@@ -50,6 +50,21 @@ public static class GifExporter
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
 
+        return Task.Run(
+            () => WriteFramesAsync(source, destination, trim, width, height, frameRate, progress, cancellation),
+            cancellation);
+    }
+
+    private static async Task<GifExportResult> WriteFramesAsync(
+        StorageFile source,
+        StorageFile destination,
+        VideoTrim trim,
+        int width,
+        int height,
+        int frameRate,
+        IProgress<double>? progress,
+        CancellationToken cancellation)
+    {
         var rate = Math.Clamp(frameRate, GifRecordingPlan.MinFrameRate, GifRecordingPlan.MaxFrameRate);
 
         // The rate asked for, at both ends of the export. A GIF stores a delay in whole
@@ -65,8 +80,7 @@ public static class GifExporter
         var step = 1.0 / rate;
         var timing = new GifFrameTiming();
 
-        var composition = new MediaComposition();
-        composition.Clips.Add(await MediaClip.CreateFromFileAsync(source));
+        using var frames = new RecordingFrames(source.Path);
 
         using var output = await destination.OpenAsync(FileAccessMode.ReadWrite);
 
@@ -101,7 +115,8 @@ public static class GifExporter
                 break;
             }
 
-            var pixels = await FrameAtAsync(composition, at, width, height);
+            var pixels = FrameScaler.Downscale(
+                frames.At(at), frames.Width, frames.Height, width, height);
 
             if (written > 0)
             {
@@ -141,44 +156,6 @@ public static class GifExporter
 
         await encoder.FlushAsync();
         return new GifExportResult(written, truncated);
-    }
-
-    /// <summary>The frame at <paramref name="seconds"/>, scaled, as BGRA bytes.</summary>
-    /// <remarks>
-    /// <see cref="VideoFramePrecision.NearestFrame"/> rather than the nearest key frame:
-    /// key frames in a screen recording can be seconds apart, and a GIF sampled at them
-    /// would hold still and then jump.
-    /// </remarks>
-    private static async Task<byte[]> FrameAtAsync(
-        MediaComposition composition,
-        double seconds,
-        int width,
-        int height)
-    {
-        using var thumbnail = await composition.GetThumbnailAsync(
-            TimeSpan.FromSeconds(seconds),
-            width,
-            height,
-            VideoFramePrecision.NearestFrame);
-
-        var decoder = await BitmapDecoder.CreateAsync(thumbnail);
-        var pixels = await decoder.GetPixelDataAsync(
-            BitmapPixelFormat.Bgra8,
-            BitmapAlphaMode.Ignore,
-
-            // Scaled here as well as at the thumbnail, because a thumbnail is documented
-            // to be fitted inside what it is asked for and would come back short on one
-            // edge for any aspect ratio that does not match — and every frame of a GIF must
-            // be the same size. Measured on 10.0.26200 it is doing nothing: GetThumbnailAsync
-            // stretches to exactly the size asked for, both wider and taller than the
-            // source's own shape. Kept anyway, because a resample that is already the right
-            // size costs nothing and the failure it guards against is a file no viewer will
-            // open.
-            new BitmapTransform { ScaledWidth = (uint)width, ScaledHeight = (uint)height },
-            ExifOrientationMode.IgnoreExifOrientation,
-            ColorManagementMode.DoNotColorManage);
-
-        return pixels.DetachPixelData();
     }
 
     /// <summary>

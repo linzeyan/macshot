@@ -152,7 +152,7 @@ public static class AnnotationRasterizer
         }
     }
 
-    private static void DrawAnnotation(byte[] pixels, int width, int height, Annotation annotation)
+    internal static void DrawAnnotation(byte[] pixels, int width, int height, Annotation annotation)
     {
         switch (annotation.Tool)
         {
@@ -429,7 +429,7 @@ public static class AnnotationRasterizer
             return;
         }
 
-        var mask = CoverageMask.ForBounds(swept, 0, width, height);
+        using var mask = CoverageMask.ForBounds(swept, 0, width, height);
         if (mask is null)
         {
             return;
@@ -537,7 +537,7 @@ public static class AnnotationRasterizer
     /// would need two layers, and the second would darken what the first already had.
     /// </para>
     /// </remarks>
-    private static void Spotlight(byte[] pixels, int width, int height, IReadOnlyList<Annotation> marks)
+    internal static void Spotlight(byte[] pixels, int width, int height, IReadOnlyList<Annotation> marks)
     {
         var lit = new List<CaptureRegion>();
         var strength = 0d;
@@ -565,49 +565,59 @@ public static class AnnotationRasterizer
             return;
         }
 
-        // How much of each row every spotlight covers, worked out once for the row rather
-        // than again at every pixel along it.
-        var down = new double[lit.Count];
-
-        for (var y = 0; y < height; y++)
+        // Nearly every pixel is either lit or as dark as the dim goes, and what that does to
+        // a channel is one of 256 answers.
+        var dimmed = new byte[256];
+        for (var value = 0; value < dimmed.Length; value++)
         {
-            var reaches = false;
-            for (var index = 0; index < lit.Count; index++)
-            {
-                down[index] = Overlap(lit[index].Y, lit[index].Bottom, y);
-                reaches |= down[index] > 0;
-            }
+            dimmed[value] = Darken((byte)value, strength);
+        }
 
-            for (var x = 0; x < width; x++)
+        RowBands.Run(height, width, (from, to) =>
+        {
+            var brightness = new double[width];
+            for (var y = from; y < to; y++)
             {
-                var brightest = 0d;
-                if (reaches)
+                var row = pixels.AsSpan(y * width * 4, width * 4);
+                Array.Clear(brightness);
+                foreach (var region in lit)
                 {
-                    for (var index = 0; index < lit.Count && brightest < 1; index++)
+                    var down = Overlap(region.Y, region.Bottom, y);
+                    if (down <= 0)
                     {
-                        if (down[index] <= 0)
-                        {
-                            continue;
-                        }
+                        continue;
+                    }
 
-                        brightest = Math.Max(
-                            brightest,
-                            down[index] * Overlap(lit[index].X, lit[index].Right, x));
+                    var last = Math.Min(width - 1, (int)Math.Ceiling(region.Right));
+                    for (var x = (int)Math.Floor(region.X); x <= last; x++)
+                    {
+                        brightness[x] = Math.Max(brightness[x], down * Overlap(region.X, region.Right, x));
                     }
                 }
 
-                var alpha = (1 - brightest) * strength;
-                if (alpha <= 0)
+                for (var x = 0; x < width; x++)
                 {
-                    continue;
-                }
+                    var offset = x * 4;
+                    if (brightness[x] <= 0)
+                    {
+                        row[offset] = dimmed[row[offset]];
+                        row[offset + 1] = dimmed[row[offset + 1]];
+                        row[offset + 2] = dimmed[row[offset + 2]];
+                        continue;
+                    }
 
-                var offset = ((y * width) + x) * 4;
-                pixels[offset] = Darken(pixels[offset], alpha);
-                pixels[offset + 1] = Darken(pixels[offset + 1], alpha);
-                pixels[offset + 2] = Darken(pixels[offset + 2], alpha);
+                    var alpha = (1 - brightness[x]) * strength;
+                    if (alpha <= 0)
+                    {
+                        continue;
+                    }
+
+                    row[offset] = Darken(row[offset], alpha);
+                    row[offset + 1] = Darken(row[offset + 1], alpha);
+                    row[offset + 2] = Darken(row[offset + 2], alpha);
+                }
             }
-        }
+        });
     }
 
     /// <summary>
@@ -1486,7 +1496,7 @@ public static class AnnotationRasterizer
 
         void Lay(AnnotationStyle laid)
         {
-            var mask = CoverageMask.ForBounds(
+            using var mask = CoverageMask.ForBounds(
                 bounds,
                 (laid.StrokeWidth / 2) + AntialiasMargin,
                 width,
@@ -1526,7 +1536,7 @@ public static class AnnotationRasterizer
         CaptureRegion bounds,
         AnnotationStyle style)
     {
-        var mask = CoverageMask.ForBounds(bounds, 1, width, height);
+        using var mask = CoverageMask.ForBounds(bounds, 1, width, height);
         if (mask is null)
         {
             return;

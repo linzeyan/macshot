@@ -214,8 +214,12 @@ public sealed class ScrollCaptureSession
         {
             frames++;
 
-            var outcome = pixels is not null
-                ? stitcher.Add(pixels)
+            // Off the thread the Stop button and the preview are on: finding where a frame
+            // joins the last is tens of milliseconds of comparing on a large region. One at
+            // a time all the same, so the stitcher never sees two threads at once.
+            var frame = pixels;
+            var outcome = frame is not null
+                ? await Task.Run(() => stitcher.Add(frame))
                 : ScrollStitchOutcome.Rejected;
 
             Progressed?.Invoke(this, new ScrollCaptureProgress(frames, stitcher.Height));
@@ -226,7 +230,7 @@ public sealed class ScrollCaptureSession
                 && outcome is ScrollStitchOutcome.Seeded or ScrollStitchOutcome.Advanced
                 && (frames == 1 || frames % PreviewEveryFrames == 0))
             {
-                var (preview, width, height) = stitcher.ToPreview(PreviewWidth);
+                var (preview, width, height) = await Task.Run(() => stitcher.ToPreview(PreviewWidth));
                 if (height > 0)
                 {
                     watcher(this, new ScrollCapturePreview(preview, width, height));
@@ -236,7 +240,7 @@ public sealed class ScrollCaptureSession
             var stop = policy.Observe(outcome, stitcher.Height);
             if (stop != ScrollCaptureStop.None)
             {
-                return Finish(first, crop, stitcher, stop, frames);
+                return await Task.Run(() => Finish(first, crop, stitcher, stop, frames));
             }
 
             // Before the Stop button, so a page that was both stopped and abandoned in
@@ -247,7 +251,7 @@ public sealed class ScrollCaptureSession
             {
                 // Stopping early is a complete capture of what was scrolled through,
                 // not a failure: the user asked for it to end here.
-                return Finish(first, crop, stitcher, ScrollCaptureStop.Complete, frames);
+                return await Task.Run(() => Finish(first, crop, stitcher, ScrollCaptureStop.Complete, frames));
             }
 
             if (_driven)
@@ -263,7 +267,7 @@ public sealed class ScrollCaptureSession
             {
                 // Which of the two woke it decides whether there is anything to hand back.
                 cancellation.ThrowIfCancellationRequested();
-                return Finish(first, crop, stitcher, ScrollCaptureStop.Complete, frames);
+                return await Task.Run(() => Finish(first, crop, stitcher, ScrollCaptureStop.Complete, frames));
             }
 
             // A frame of the wrong size is a window that resized under the capture.

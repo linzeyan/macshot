@@ -499,12 +499,13 @@ public static class BeautifyRenderer
     public static (int Width, int Height, byte[] Pixels) Render(
         int width,
         int height,
-        ReadOnlySpan<byte> bgraPixels,
+        byte[] bgraPixels,
         BeautifyOptions? options = null,
         double scale = 1)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
+        ArgumentNullException.ThrowIfNull(bgraPixels);
 
         if (bgraPixels.Length != checked(width * height * 4))
         {
@@ -546,7 +547,7 @@ public static class BeautifyRenderer
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
 
-        return Compose(width, height, default, options, scale);
+        return Compose(width, height, null, options, scale);
     }
 
     /// <summary>
@@ -556,11 +557,10 @@ public static class BeautifyRenderer
     private static (int Width, int Height, byte[] Pixels) Compose(
         int width,
         int height,
-        ReadOnlySpan<byte> bgraPixels,
+        byte[]? bgraPixels,
         BeautifyOptions? options,
         double scale)
     {
-        var framing = bgraPixels.Length > 0;
         var resolved = (options ?? BeautifyOptions.Default).Normalized();
 
         // Normalized() has already refused the sentinel unless there is a picture behind
@@ -604,11 +604,6 @@ public static class BeautifyRenderer
         var contactBlur = shadow * ContactBlurRatio;
         var contactOffset = shadowOffset * ContactOffsetRatio;
 
-        // One sampler for the whole scan, which saves an allocation per pixel. It answers
-        // from the mesh alone rather than from where the last pixel landed, so a scan
-        // that skips ground gets the same colours as one that does not.
-        var mesh = style.Mesh is { IsUsable: true } definition ? definition.CreateSampler() : null;
-
         // Blurred once for the whole scan rather than per pixel, and scaled to cover the
         // frame the way macshot does (BeautifyRenderer.swift:645): the larger of the two
         // ratios, centred, so the picture fills the background whatever shape either is
@@ -620,128 +615,161 @@ public static class BeautifyRenderer
         var pictureLeft = picture is null ? 0 : (outputWidth - (picture.Width * pictureScale)) / 2;
         var pictureTop = picture is null ? 0 : (outputHeight - (picture.Height * pictureScale)) / 2;
 
-        for (var row = 0; row < outputHeight; row++)
+        // The columns of the card that are clear of its corners and a pixel inside its sides.
+        // Between them every row under the title bar is the capture and nothing else, so
+        // neither the background nor the shadow is worked out for it.
+        var bareFrom = (int)Math.Ceiling(Math.Clamp(radius, 0, Math.Min(cardWidth, cardHeight) / 2.0)) + 1;
+        var bareTo = cardWidth - bareFrom;
+
+        RowBands.Run(outputHeight, outputWidth, (firstRow, lastRow) =>
         {
-            for (var column = 0; column < outputWidth; column++)
+            // One sampler for the band, which saves an allocation per pixel. It answers
+            // from the mesh alone rather than from where the last pixel landed, so a scan
+            // that skips ground gets the same colours as one that does not.
+            var mesh = style.Mesh is { IsUsable: true } definition ? definition.CreateSampler() : null;
+
+            for (var row = firstRow; row < lastRow; row++)
             {
-                var offset = ((row * outputWidth) + column) * 4;
-
-                var pixelX = column + 0.5 - padding;
-                var pixelY = row + 0.5 - padding;
-
-                // Negative inside the card, positive outside. One pixel of feather
-                // across the edge is what turns a stair-stepped corner into a drawn one.
-                var distance = RoundedBoxDistance(pixelX, pixelY, cardWidth, cardHeight, radius);
-                var coverage = 1 - Smoothstep(-0.5, 0.5, distance);
-
-                // The title bar belongs to the frame rather than to the capture, so it is
-                // drawn in both passes: the preview has to show it, or arming the frame
-                // would put a window's chrome on the file that the overlay never showed.
-                var onTitleBar = titleBar > 0 && pixelY < titleBar;
-
-                // Nothing else of the frame shows through the card, so the preview does not
-                // pay for the ground the capture stands on — which is most of the image.
-                // The buffer is already zeroed, and zero premultiplied is clear.
-                if (!framing && !onTitleBar && coverage >= 1)
+                var captureRow = row - padding - titleBar;
+                var bare = captureRow >= 1 && captureRow < height - 1 && bareTo > bareFrom;
+                if (bare && bgraPixels is not null)
                 {
-                    continue;
-                }
-
-                AnnotationColor background;
-                if (picture is not null && picturePixels is not null)
-                {
-                    var sourceX = Math.Clamp(
-                        (int)((column + 0.5 - pictureLeft) / pictureScale), 0, picture.Width - 1);
-                    var sourceY = Math.Clamp(
-                        (int)((row + 0.5 - pictureTop) / pictureScale), 0, picture.Height - 1);
-                    var sample = ((sourceY * picture.Width) + sourceX) * 4;
-
-                    background = new AnnotationColor(
-                        picturePixels[sample + 2],
-                        picturePixels[sample + 1],
-                        picturePixels[sample]);
-                }
-                else
-                {
-                    background = mesh is null
-                        ? style.Sample(GradientProgress(style.Angle, column, row, outputWidth, outputHeight))
-                        : mesh.Sample(
-                            (column + 0.5) / outputWidth,
-                            (row + 0.5) / outputHeight);
-                }
-
-                var blue = background.Blue;
-                var green = background.Green;
-                var red = background.Red;
-
-                if (shadow > 0 && resolved.ShadowOpacity > 0)
-                {
-                    // Cast in the order they sit: the wide ambient one first, the tight
-                    // contact one over it, so the darkest part of the result is the few
-                    // pixels directly under the edge.
-                    var ambient = 1 - Smoothstep(
-                        0,
-                        shadow,
-                        RoundedBoxDistance(pixelX, pixelY - shadowOffset, cardWidth, cardHeight, radius));
-                    var contact = 1 - Smoothstep(
-                        0,
-                        contactBlur,
-                        RoundedBoxDistance(pixelX, pixelY - contactOffset, cardWidth, cardHeight, radius));
-
-                    var strength = Over(
-                        ambient * resolved.ShadowOpacity,
-                        contact * resolved.ShadowOpacity * ContactOpacityRatio);
-                    if (strength > 0)
+                    // Copied whole: nothing of the frame shows through it, and it is most
+                    // of the image.
+                    var line = output.AsSpan(((row * outputWidth) + padding + bareFrom) * 4, (bareTo - bareFrom) * 4);
+                    bgraPixels.AsSpan(((captureRow * width) + bareFrom) * 4, line.Length).CopyTo(line);
+                    for (var alpha = 3; alpha < line.Length; alpha += 4)
                     {
-                        blue = Blend(blue, 0, strength);
-                        green = Blend(green, 0, strength);
-                        red = Blend(red, 0, strength);
+                        line[alpha] = byte.MaxValue;
                     }
                 }
 
-                var alpha = byte.MaxValue;
-                if (coverage > 0)
+                for (var column = 0; column < outputWidth; column++)
                 {
-                    if (onTitleBar)
+                    if (bare && column == padding + bareFrom)
                     {
-                        // Opaque in both passes, and blended with the background only
-                        // where the card's own rounded edge feathers through it.
-                        var chrome = TitleBarPixel(pixelX, pixelY, titleBar, pixelsPerPoint);
-                        blue = Blend(blue, chrome.Blue, coverage);
-                        green = Blend(green, chrome.Green, coverage);
-                        red = Blend(red, chrome.Red, coverage);
+                        column = padding + bareTo;
                     }
-                    else if (framing)
-                    {
-                        var sourceX = Math.Clamp((int)pixelX, 0, width - 1);
-                        var sourceY = Math.Clamp((int)(pixelY - titleBar), 0, height - 1);
-                        var from = ((sourceY * width) + sourceX) * 4;
 
-                        blue = Blend(blue, bgraPixels[from], coverage);
-                        green = Blend(green, bgraPixels[from + 1], coverage);
-                        red = Blend(red, bgraPixels[from + 2], coverage);
+                    var offset = ((row * outputWidth) + column) * 4;
+
+                    var pixelX = column + 0.5 - padding;
+                    var pixelY = row + 0.5 - padding;
+
+                    // Negative inside the card, positive outside. One pixel of feather
+                    // across the edge is what turns a stair-stepped corner into a drawn one.
+                    var distance = RoundedBoxDistance(pixelX, pixelY, cardWidth, cardHeight, radius);
+                    var coverage = 1 - Smoothstep(-0.5, 0.5, distance);
+
+                    // The title bar belongs to the frame rather than to the capture, so it is
+                    // drawn in both passes: the preview has to show it, or arming the frame
+                    // would put a window's chrome on the file that the overlay never showed.
+                    var onTitleBar = titleBar > 0 && pixelY < titleBar;
+
+                    // Nothing else of the frame shows through the card, so the preview does not
+                    // pay for the ground the capture stands on — which is most of the image.
+                    // The buffer is already zeroed, and zero premultiplied is clear.
+                    if (bgraPixels is null && !onTitleBar && coverage >= 1)
+                    {
+                        continue;
+                    }
+
+                    AnnotationColor background;
+                    if (picture is not null && picturePixels is not null)
+                    {
+                        var sourceX = Math.Clamp(
+                            (int)((column + 0.5 - pictureLeft) / pictureScale), 0, picture.Width - 1);
+                        var sourceY = Math.Clamp(
+                            (int)((row + 0.5 - pictureTop) / pictureScale), 0, picture.Height - 1);
+                        var sample = ((sourceY * picture.Width) + sourceX) * 4;
+
+                        background = new AnnotationColor(
+                            picturePixels[sample + 2],
+                            picturePixels[sample + 1],
+                            picturePixels[sample]);
                     }
                     else
                     {
-                        // The capture is not here to be blended with — it is underneath,
-                        // already on screen. Giving away exactly the coverage it would
-                        // have taken lets it show through by the same amount, so the
-                        // feathered edge and the rounded corners come out where the file
-                        // would have put them.
-                        var showing = 1 - coverage;
-                        blue = Scale(blue, showing);
-                        green = Scale(green, showing);
-                        red = Scale(red, showing);
-                        alpha = Scale(byte.MaxValue, showing);
+                        background = mesh is null
+                            ? style.Sample(GradientProgress(style.Angle, column, row, outputWidth, outputHeight))
+                            : mesh.Sample(
+                                (column + 0.5) / outputWidth,
+                                (row + 0.5) / outputHeight);
                     }
-                }
 
-                output[offset] = blue;
-                output[offset + 1] = green;
-                output[offset + 2] = red;
-                output[offset + 3] = alpha;
+                    var blue = background.Blue;
+                    var green = background.Green;
+                    var red = background.Red;
+
+                    if (shadow > 0 && resolved.ShadowOpacity > 0)
+                    {
+                        // Cast in the order they sit: the wide ambient one first, the tight
+                        // contact one over it, so the darkest part of the result is the few
+                        // pixels directly under the edge.
+                        var ambient = 1 - Smoothstep(
+                            0,
+                            shadow,
+                            RoundedBoxDistance(pixelX, pixelY - shadowOffset, cardWidth, cardHeight, radius));
+                        var contact = 1 - Smoothstep(
+                            0,
+                            contactBlur,
+                            RoundedBoxDistance(pixelX, pixelY - contactOffset, cardWidth, cardHeight, radius));
+
+                        var strength = Over(
+                            ambient * resolved.ShadowOpacity,
+                            contact * resolved.ShadowOpacity * ContactOpacityRatio);
+                        if (strength > 0)
+                        {
+                            blue = Blend(blue, 0, strength);
+                            green = Blend(green, 0, strength);
+                            red = Blend(red, 0, strength);
+                        }
+                    }
+
+                    var alpha = byte.MaxValue;
+                    if (coverage > 0)
+                    {
+                        if (onTitleBar)
+                        {
+                            // Opaque in both passes, and blended with the background only
+                            // where the card's own rounded edge feathers through it.
+                            var chrome = TitleBarPixel(pixelX, pixelY, titleBar, pixelsPerPoint);
+                            blue = Blend(blue, chrome.Blue, coverage);
+                            green = Blend(green, chrome.Green, coverage);
+                            red = Blend(red, chrome.Red, coverage);
+                        }
+                        else if (bgraPixels is not null)
+                        {
+                            var sourceX = Math.Clamp((int)pixelX, 0, width - 1);
+                            var sourceY = Math.Clamp((int)(pixelY - titleBar), 0, height - 1);
+                            var from = ((sourceY * width) + sourceX) * 4;
+
+                            blue = Blend(blue, bgraPixels[from], coverage);
+                            green = Blend(green, bgraPixels[from + 1], coverage);
+                            red = Blend(red, bgraPixels[from + 2], coverage);
+                        }
+                        else
+                        {
+                            // The capture is not here to be blended with — it is underneath,
+                            // already on screen. Giving away exactly the coverage it would
+                            // have taken lets it show through by the same amount, so the
+                            // feathered edge and the rounded corners come out where the file
+                            // would have put them.
+                            var showing = 1 - coverage;
+                            blue = Scale(blue, showing);
+                            green = Scale(green, showing);
+                            red = Scale(red, showing);
+                            alpha = Scale(byte.MaxValue, showing);
+                        }
+                    }
+
+                    output[offset] = blue;
+                    output[offset + 1] = green;
+                    output[offset + 2] = red;
+                    output[offset + 3] = alpha;
+                }
             }
-        }
+        });
 
         return (outputWidth, outputHeight, output);
     }

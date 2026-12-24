@@ -125,6 +125,26 @@ public sealed class VideoEffectsCompositorTests
             ]);
     }
 
+    /// <summary>
+    /// A recording's stated length runs a fraction past its last frame, and an export of
+    /// the whole of it asks for a moment in between. That moment shows the last frame; it
+    /// was an exception, on the final frame of an export that had taken a minute, and what
+    /// it left behind was a file that would not play.
+    /// </summary>
+    [TestMethod]
+    public async Task Regression_fb20261224a_WriteAsync_HoldsTheLastFrameToTheEndOfTheStatedLength()
+    {
+        const double stated = SourceSeconds + 0.1;
+        var effects = new VideoEffects();
+        effects.Speeds.Add(new VideoSpeedSegment(1, 2, 2.0));
+
+        var (written, _) = await TestExport.RunAsync(
+            _scratch, await TestVideo.WriteSecondsAsync(_scratch, SourceSeconds), stated, effects);
+
+        Assert.AreEqual(stated - 0.5, await TestVideo.SecondsAsync(written), 0.2);
+        await AssertSecondsAsync(written, [(0.5, 0), (4.0, 4), (5.3, 5)]);
+    }
+
     private async Task AssertSecondsAsync(
         StorageFile written, (double At, int Second)[] expected)
     {

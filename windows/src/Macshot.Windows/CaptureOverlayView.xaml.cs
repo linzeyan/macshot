@@ -2220,7 +2220,7 @@ public sealed partial class CaptureOverlayView : UserControl
             _effects = options;
             if (_selection is { } region)
             {
-                AnnotationCanvas.Present(PixelsFor(region), region, _placement);
+                AnnotationCanvas.PresentSoon(() => RawPixelsFor(region), options, region, _placement);
             }
         };
         AnnotationToolbar.CommandInvoked += (_, command) => RunToolbarCommand(command);

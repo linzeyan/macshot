@@ -39,13 +39,18 @@ public static class FrameZoom
     /// frames in an export. Copying a display's worth of pixels to return the same image
     /// is worth not doing thirty times a second.
     /// </remarks>
+    /// <param name="into">
+    /// A buffer to write the answer to, when the caller has one of the right size to spare:
+    /// an export asks for one of these a frame.
+    /// </param>
     public static byte[] Sample(
         byte[] pixels,
         int width,
         int height,
         CaptureRegion region,
         int targetWidth,
-        int targetHeight)
+        int targetHeight,
+        byte[]? into = null)
     {
         ArgumentNullException.ThrowIfNull(pixels);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
@@ -76,7 +81,8 @@ public static class FrameZoom
             return pixels;
         }
 
-        var sampled = new byte[checked(targetWidth * targetHeight * BytesPerPixel)];
+        var size = checked(targetWidth * targetHeight * BytesPerPixel);
+        var sampled = into?.Length == size ? into : new byte[size];
 
         // Pixel centres, not pixel corners. Mapping corner to corner shifts the picture
         // half an output pixel up and left, which at 1:1 is the difference between the
@@ -84,49 +90,48 @@ public static class FrameZoom
         var stepX = region.Width / targetWidth;
         var stepY = region.Height / targetHeight;
 
-        for (var targetY = 0; targetY < targetHeight; targetY++)
+        // The same columns are read for every row, so where they are is worked out once.
+        var columns = new (int Left, int Right, double Weight)[targetWidth];
+        for (var targetX = 0; targetX < targetWidth; targetX++)
         {
-            var sourceY = region.Y + ((targetY + 0.5) * stepY) - 0.5;
-            var topRow = (int)Math.Floor(sourceY);
-            var downWeight = sourceY - topRow;
+            var sourceX = region.X + ((targetX + 0.5) * stepX) - 0.5;
+            var leftColumn = (int)Math.Floor(sourceX);
+            columns[targetX] = (
+                Math.Clamp(leftColumn, 0, width - 1) * BytesPerPixel,
+                Math.Clamp(leftColumn + 1, 0, width - 1) * BytesPerPixel,
+                sourceX - leftColumn);
+        }
 
-            var top = Math.Clamp(topRow, 0, height - 1);
-            var bottom = Math.Clamp(topRow + 1, 0, height - 1);
-            var topOffset = top * width * BytesPerPixel;
-            var bottomOffset = bottom * width * BytesPerPixel;
-
-            for (var targetX = 0; targetX < targetWidth; targetX++)
+        RowBands.Run(targetHeight, targetWidth, (from, to) =>
+        {
+            for (var targetY = from; targetY < to; targetY++)
             {
-                var sourceX = region.X + ((targetX + 0.5) * stepX) - 0.5;
-                var leftColumn = (int)Math.Floor(sourceX);
-                var rightWeight = sourceX - leftColumn;
+                var sourceY = region.Y + ((targetY + 0.5) * stepY) - 0.5;
+                var topRow = (int)Math.Floor(sourceY);
+                var downWeight = sourceY - topRow;
 
-                var left = Math.Clamp(leftColumn, 0, width - 1) * BytesPerPixel;
-                var right = Math.Clamp(leftColumn + 1, 0, width - 1) * BytesPerPixel;
+                var top = pixels.AsSpan(Math.Clamp(topRow, 0, height - 1) * width * BytesPerPixel, width * BytesPerPixel);
+                var bottom = pixels.AsSpan(Math.Clamp(topRow + 1, 0, height - 1) * width * BytesPerPixel, width * BytesPerPixel);
+                var line = sampled.AsSpan(targetY * targetWidth * BytesPerPixel, targetWidth * BytesPerPixel);
 
-                var target = ((targetY * targetWidth) + targetX) * BytesPerPixel;
-
-                for (var channel = 0; channel < BytesPerPixel; channel++)
+                for (var targetX = 0; targetX < columns.Length; targetX++)
                 {
-                    var topValue = Lerp(
-                        pixels[topOffset + left + channel],
-                        pixels[topOffset + right + channel],
-                        rightWeight);
+                    var (left, right, rightWeight) = columns[targetX];
+                    for (var channel = 0; channel < BytesPerPixel; channel++)
+                    {
+                        var topValue = Lerp(top[left + channel], top[right + channel], rightWeight);
+                        var bottomValue = Lerp(bottom[left + channel], bottom[right + channel], rightWeight);
 
-                    var bottomValue = Lerp(
-                        pixels[bottomOffset + left + channel],
-                        pixels[bottomOffset + right + channel],
-                        rightWeight);
-
-                    // Rounded rather than truncated: truncation loses up to a whole level
-                    // per channel, and a gradient resampled that way bands visibly.
-                    sampled[target + channel] = (byte)Math.Clamp(
-                        Math.Round(Lerp(topValue, bottomValue, downWeight)),
-                        0,
-                        255);
+                        // Rounded rather than truncated: truncation loses up to a whole level
+                        // per channel, and a gradient resampled that way bands visibly.
+                        line[(targetX * BytesPerPixel) + channel] = (byte)Math.Clamp(
+                            Math.Round(Lerp(topValue, bottomValue, downWeight)),
+                            0,
+                            255);
+                    }
                 }
             }
-        }
+        });
 
         return sampled;
     }

@@ -51,6 +51,7 @@ public sealed class TrayIconService : IDisposable
     private const uint WmLeftButtonUp = 0x0202;
     private const uint WmRightButtonUp = 0x0205;
     private const uint WmNull = 0x0000;
+    private const uint WmInitMenuPopup = 0x0117;
 
     private const uint MenuString = 0x00000000;
     private const uint MenuSeparator = 0x00000800;
@@ -59,7 +60,6 @@ public sealed class TrayIconService : IDisposable
     private const uint MenuChecked = 0x00000008;
     private const uint TrackReturnCommand = 0x0100;
     private const uint TrackRightButton = 0x0002;
-    private const uint TrackNoNotify = 0x0080;
 
     private const int ApplicationIcon = 32512;
     private const uint IconId = 1;
@@ -75,6 +75,12 @@ public sealed class TrayIconService : IDisposable
     private readonly MessageWindow _window;
     private readonly List<MenuEntry> _menuItems = [];
     private readonly bool _visible;
+
+    /// <summary>
+    /// The pictures of the menu that is up, on their way: which line each belongs on, and
+    /// the decode that ends in its bitmap. Empty when no menu is open.
+    /// </summary>
+    private readonly List<PendingPicture> _pictures = [];
 
     /// <summary>
     /// The icon the shell is currently showing, and whether it is ours to destroy.
@@ -337,6 +343,12 @@ public sealed class TrayIconService : IDisposable
 
     private void OnMessageReceived(object? sender, WindowMessageEventArgs args)
     {
+        if (args.Message == WmInitMenuPopup)
+        {
+            ShowPictures(args.WParam);
+            return;
+        }
+
         if (args.Message != TrayCallbackMessage)
         {
             return;
@@ -375,12 +387,6 @@ public sealed class TrayIconService : IDisposable
             return;
         }
 
-        // The pictures a submenu drew itself with, kept until the menu is gone. Released
-        // after DestroyMenu rather than before: the shell reads the bitmap while the menu
-        // is still up, and freeing one early is a right-click that draws from a dead
-        // handle.
-        var pictures = new List<IntPtr>();
-
         try
         {
             for (var position = 0; position < _menuItems.Count; position++)
@@ -400,7 +406,7 @@ public sealed class TrayIconService : IDisposable
                     AppendMenu(
                         menu,
                         MenuPopup,
-                        new UIntPtr((ulong)BuildSubmenu(items(), entry.EmptyText!, pictures).ToInt64()),
+                        new UIntPtr((ulong)BuildSubmenu(items(), entry.EmptyText!).ToInt64()),
                         Literal(entry.Text));
                 }
                 else
@@ -435,10 +441,14 @@ public sealed class TrayIconService : IDisposable
             // Documented requirement: a tray menu only dismisses correctly when its
             // owner is foreground, and the window needs a nudge afterwards so the
             // menu closes when the user clicks away.
+            //
+            // Without TPM_NONOTIFY, which would also keep back the WM_INITMENUPOPUP the
+            // submenu's pictures are put on by. The choice still comes back as the return
+            // value rather than as a WM_COMMAND.
             SetForegroundWindow(_window.Handle);
             var command = TrackPopupMenuEx(
                 menu,
-                TrackReturnCommand | TrackRightButton | TrackNoNotify,
+                TrackReturnCommand | TrackRightButton,
                 cursor.X,
                 cursor.Y,
                 _window.Handle,
@@ -454,10 +464,57 @@ public sealed class TrayIconService : IDisposable
         {
             DestroyMenu(menu);
 
-            foreach (var picture in pictures)
+            // Released after DestroyMenu rather than before: the shell reads the bitmap
+            // while the menu is still up, and freeing one early is a right-click that draws
+            // from a dead handle. Each when its own decode is done, because the menu may
+            // well have closed before the submenu was ever looked at.
+            foreach (var picture in _pictures)
             {
-                MenuThumbnails.Release(picture);
+                _ = picture.Bitmap.ContinueWith(
+                    static done => MenuThumbnails.Release(done.Result),
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnRanToCompletion,
+                    TaskScheduler.Default);
             }
+
+            _pictures.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Puts the pictures on a submenu that is about to appear.
+    /// </summary>
+    /// <remarks>
+    /// Here rather than while the menu is built: ten full-size captures are a quarter of a
+    /// second of decoding, and every right-click paid it in front of the menu whether or not
+    /// the submenu was then opened. Windows holds a submenu back for a moment after the
+    /// pointer reaches it, which is usually longer than what is left to wait for.
+    /// </remarks>
+    private void ShowPictures(IntPtr menu)
+    {
+        foreach (var picture in _pictures)
+        {
+            if (picture.Menu != menu)
+            {
+                continue;
+            }
+
+            var bitmap = picture.Bitmap.GetAwaiter().GetResult();
+            if (bitmap == IntPtr.Zero)
+            {
+                continue;
+            }
+
+            // By position rather than by id, because two entries can share an id: the
+            // separator is appended with zero, and so is every entry of an empty submenu.
+            var info = new MenuItemInfo
+            {
+                Size = (uint)Marshal.SizeOf<MenuItemInfo>(),
+                Mask = MenuMaskBitmap,
+                ItemBitmap = bitmap,
+            };
+
+            SetMenuItemInfo(menu, (uint)picture.Position, byPosition: true, ref info);
         }
     }
 
@@ -558,16 +615,13 @@ public sealed class TrayIconService : IDisposable
     /// none — an empty submenu opens as a blank rectangle, which reads as a defect
     /// rather than as "nothing here yet".
     /// </summary>
-    /// <param name="pictures">
-    /// Collects the bitmaps made here, which the caller gives back once the menu has
-    /// closed. A menu does not own what is set on it, and a submenu's pictures are the
-    /// captures the history held at the moment it was opened — so unlike
+    /// <remarks>
+    /// The pictures are only started here, on <see cref="_pictures"/>, and go on in
+    /// <see cref="ShowPictures"/>. A menu does not own what is set on it, and a submenu's
+    /// pictures are the captures the history held at the moment it was opened — so unlike
     /// <see cref="MenuIcons"/>'s glyphs there is nothing to keep them for.
-    /// </param>
-    private static IntPtr BuildSubmenu(
-        IReadOnlyList<TrayMenuEntry> entries,
-        string emptyText,
-        ICollection<IntPtr> pictures)
+    /// </remarks>
+    private IntPtr BuildSubmenu(IReadOnlyList<TrayMenuEntry> entries, string emptyText)
     {
         var submenu = CreatePopupMenu();
         if (submenu == IntPtr.Zero)
@@ -597,30 +651,10 @@ public sealed class TrayIconService : IDisposable
                 new UIntPtr((uint)entry.Id),
                 Literal(entry.Text));
 
-            if (entry.Picture is not { } picture)
+            if (entry.Picture is { } picture)
             {
-                continue;
+                _pictures.Add(new PendingPicture(submenu, position, Task.Run(() => MenuThumbnails.TryLoad(picture))));
             }
-
-            var bitmap = MenuThumbnails.TryLoad(picture);
-            if (bitmap == IntPtr.Zero)
-            {
-                continue;
-            }
-
-            pictures.Add(bitmap);
-
-            // By position rather than by id, because two entries can share an id: the
-            // separator above is appended with zero, and so is every entry of an empty
-            // submenu.
-            var info = new MenuItemInfo
-            {
-                Size = (uint)Marshal.SizeOf<MenuItemInfo>(),
-                Mask = MenuMaskBitmap,
-                ItemBitmap = bitmap,
-            };
-
-            SetMenuItemInfo(submenu, (uint)position, byPosition: true, ref info);
         }
 
         return submenu;
@@ -639,6 +673,9 @@ public sealed class TrayIconService : IDisposable
     /// </remarks>
     private static string Literal(string text) =>
         text.Replace("&", "&&", StringComparison.Ordinal);
+
+    /// <summary>A submenu line's picture, and the decode it comes out of.</summary>
+    private sealed record PendingPicture(IntPtr Menu, int Position, Task<IntPtr> Bitmap);
 
     /// <summary>
     /// A menu line: a command, a separator (no text), or a submenu (a callback that

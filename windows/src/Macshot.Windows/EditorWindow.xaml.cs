@@ -344,23 +344,25 @@ public sealed partial class EditorWindow : Window
     private void Present()
     {
         Title = $"macshot — {_frame.Width} × {_frame.Height}";
-        var shown = _effects.IsIdentity
-            ? _frame
-            : new CapturedFrame(
-                _frame.VirtualX,
-                _frame.VirtualY,
-                _frame.Width,
-                _frame.Height,
-                ImageEffects.Apply(_frame.Width, _frame.Height, _frame.BgraPixels, _effects),
-                _frame.Scale);
 
         // Before the canvas is presented onto it: the surface it draws on is the one this
         // sizes and insets, and presenting into a surface still the previous size would
         // stretch the capture until the next layout pass.
         ShowFrame();
 
-        AnnotationCanvas.Present(shown, new CaptureRegion(0, 0, shown.Width, shown.Height), _placement);
+        AnnotationCanvas.Present(Adjusted(), new CaptureRegion(0, 0, _frame.Width, _frame.Height), _placement);
     }
+
+    /// <summary>The current image taken through the adjustment, if there is one.</summary>
+    private CapturedFrame Adjusted() => _effects.IsIdentity
+        ? _frame
+        : new CapturedFrame(
+            _frame.VirtualX,
+            _frame.VirtualY,
+            _frame.Width,
+            _frame.Height,
+            ImageEffects.Apply(_frame.Width, _frame.Height, _frame.BgraPixels, _effects),
+            _frame.Scale);
 
     /// <summary>
     /// How this capture is framed: what it is carrying, with the picture it named.
@@ -522,7 +524,8 @@ public sealed partial class EditorWindow : Window
         AnnotationToolbar.EffectsChanged += (_, options) =>
         {
             _effects = options;
-            Present();
+            AnnotationCanvas.PresentSoon(
+                () => _frame, options, new CaptureRegion(0, 0, _frame.Width, _frame.Height), _placement);
 
             // By hand, because an adjustment is the one edit that leaves no undo step and
             // no image operation behind — it is a layer the delivered pixels are taken

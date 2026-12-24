@@ -92,6 +92,17 @@ public sealed partial class AnnotationCanvasView : UserControl
 
     private RasterAnnotationPreview? _preview;
     private CapturedFrame? _source;
+
+    /// <summary>The picture <see cref="PresentSoon"/> was last asked for and has not shown yet.</summary>
+    private Action? _owed;
+
+    /// <summary>
+    /// The pixels on show and the ones on show before them, where <see cref="PresentSoon"/>
+    /// had them made. Nobody else has either, so the older is what the next are made in: at
+    /// 4K each is 32MB, and a slider goes through sixty of them a second.
+    /// </summary>
+    private byte[]? _made;
+    private byte[]? _retired;
     private CaptureRegion _region;
 
     private TextBox? _textEntry;
@@ -157,6 +168,9 @@ public sealed partial class AnnotationCanvasView : UserControl
         ArgumentNullException.ThrowIfNull(pixels);
         ArgumentNullException.ThrowIfNull(placement);
 
+        _owed = null;
+        _retired = _made;
+        _made = null;
         _source = pixels;
         _region = region;
         _placement = placement;
@@ -175,28 +189,91 @@ public sealed partial class AnnotationCanvasView : UserControl
             editor.SnapRegion = region;
         }
 
-        _preview?.Detach();
-        _preview = new RasterAnnotationPreview(AnnotationLayer, placement, pixels, region);
+        if (_preview?.TryReplace(pixels, region, placement) is not true)
+        {
+            _preview?.Detach();
+            _preview = new RasterAnnotationPreview(AnnotationLayer, placement, pixels, region);
+        }
+
         Render();
     }
 
+    /// <summary>
+    /// The same once the input already waiting has been taken, for a slider: making the
+    /// pixels takes longer than the pointer takes to move again, and of everything a drag
+    /// passes through only where it has got to is worth showing.
+    /// </summary>
+    /// <param name="pixels">The capture without the adjustment.</param>
+    public void PresentSoon(
+        Func<CapturedFrame> pixels,
+        ImageEffectsOptions effects,
+        CaptureRegion region,
+        IFramePlacement placement)
+    {
+        ArgumentNullException.ThrowIfNull(pixels);
+        ArgumentNullException.ThrowIfNull(effects);
+        ArgumentNullException.ThrowIfNull(placement);
+
+        var queued = _owed is not null;
+        _owed = () =>
+        {
+            var raw = pixels();
+            if (effects.IsIdentity)
+            {
+                Present(raw, region, placement);
+                return;
+            }
+
+            var made = ImageEffects.Apply(raw.Width, raw.Height, raw.BgraPixels, effects, _retired);
+            Present(
+                new CapturedFrame(raw.VirtualX, raw.VirtualY, raw.Width, raw.Height, made, raw.Scale),
+                region,
+                placement);
+            _made = made;
+        };
+
+        if (!queued)
+        {
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, ShowOwed);
+        }
+    }
+
+    /// <summary>
+    /// Shows what is owed now. Called ahead of anything that reads the picture, so that
+    /// nothing is delivered or sampled from the one before the last slider step.
+    /// </summary>
+    private void ShowOwed()
+    {
+        var owed = _owed;
+        _owed = null;
+        owed?.Invoke();
+    }
+
     /// <summary>The pixels on show, ready to be delivered.</summary>
-    public CapturedFrame? ToFrame() => _preview?.ToFrame();
+    public CapturedFrame? ToFrame()
+    {
+        ShowOwed();
+        return _preview?.ToFrame();
+    }
 
     /// <summary>
     /// Lets go of the capture and everything drawn over it, for a surface that has been
     /// taken down.
     /// </summary>
     /// <remarks>
-    /// Four copies of the chosen region are held while it is being annotated: the frame it
-    /// came in as, the untouched baseline the marks are composited over, the working buffer
-    /// they are composited into, and the bitmap that shows the result. For a full-screen
-    /// capture that is four screens, and the surface itself is not something the framework
+    /// Up to five copies of the chosen region are held while it is being annotated: the frame
+    /// it came in as, the untouched baseline the marks are composited over where that is not
+    /// the same pixels, the picture with the settled marks on it, the working buffer the rest
+    /// are composited into, and the bitmap that shows the result. For a full-screen capture
+    /// that is as many screens, and the surface itself is not something the framework
     /// gives back — see <see cref="CaptureOverlayHost"/> — so leaving them attached is
     /// leaving them for the life of the process.
     /// </remarks>
     public void Release()
     {
+        _owed = null;
+        _made = null;
+        _retired = null;
         _preview?.Detach();
         _preview = null;
         _source = null;
@@ -208,7 +285,14 @@ public sealed partial class AnnotationCanvasView : UserControl
     /// What is on the canvas — the capture with the marks drawn into it — and where it
     /// sits, or null before anything is being previewed. What the colour sampler reads.
     /// </summary>
-    public RenderedRegion? Rendered => _preview?.Rendered;
+    public RenderedRegion? Rendered
+    {
+        get
+        {
+            ShowOwed();
+            return _preview?.Rendered;
+        }
+    }
 
     /// <summary>
     /// The same capture in the pieces it was made from, for archiving it in a form that

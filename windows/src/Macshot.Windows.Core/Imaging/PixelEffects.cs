@@ -181,11 +181,12 @@ public static class PixelEffects
         // clamping keeps the result deterministic.
         var source = ExtractRegion(bgraPixels, width, left, top, regionWidth, regionHeight);
         var scratch = new byte[source.Length];
+        var averages = Averages((boxRadius * 2) + 1);
 
         for (var pass = 0; pass < 3; pass++)
         {
-            BoxBlur(source, scratch, regionWidth, regionHeight, boxRadius, horizontal: true);
-            BoxBlur(scratch, source, regionWidth, regionHeight, boxRadius, horizontal: false);
+            BlurAcross(source, scratch, regionWidth, regionHeight, boxRadius, averages);
+            BlurDown(scratch, source, regionWidth, regionHeight, boxRadius, averages);
         }
 
         WriteRegion(bgraPixels, width, left, top, regionWidth, regionHeight, source);
@@ -235,22 +236,25 @@ public static class PixelEffects
             bottomEdge[column] = AverageOutside(bgraPixels, width, height, left + column, bottom - 1, 0, 1, Reach);
         }
 
-        for (var row = 0; row < regionHeight; row++)
+        RowBands.Run(regionHeight, regionWidth, (from, to) =>
         {
-            var down = regionHeight > 1 ? (double)row / (regionHeight - 1) : 0;
-            for (var column = 0; column < regionWidth; column++)
+            for (var row = from; row < to; row++)
             {
-                var across = regionWidth > 1 ? (double)column / (regionWidth - 1) : 0;
-                var horizontal = Between(leftEdge[row], rightEdge[row], across);
-                var vertical = Between(topEdge[column], bottomEdge[column], down);
+                var down = regionHeight > 1 ? (double)row / (regionHeight - 1) : 0;
+                for (var column = 0; column < regionWidth; column++)
+                {
+                    var across = regionWidth > 1 ? (double)column / (regionWidth - 1) : 0;
+                    var horizontal = Between(leftEdge[row], rightEdge[row], across);
+                    var vertical = Between(topEdge[column], bottomEdge[column], down);
 
-                var offset = (((top + row) * width) + left + column) * 4;
-                bgraPixels[offset] = Mean(horizontal.Blue, vertical.Blue);
-                bgraPixels[offset + 1] = Mean(horizontal.Green, vertical.Green);
-                bgraPixels[offset + 2] = Mean(horizontal.Red, vertical.Red);
-                bgraPixels[offset + 3] = byte.MaxValue;
+                    var offset = (((top + row) * width) + left + column) * 4;
+                    bgraPixels[offset] = Mean(horizontal.Blue, vertical.Blue);
+                    bgraPixels[offset + 1] = Mean(horizontal.Green, vertical.Green);
+                    bgraPixels[offset + 2] = Mean(horizontal.Red, vertical.Red);
+                    bgraPixels[offset + 3] = byte.MaxValue;
+                }
             }
-        }
+        });
     }
 
     /// <summary>
@@ -331,49 +335,86 @@ public static class PixelEffects
         }
     }
 
-    private static void BoxBlur(byte[] source, byte[] destination, int width, int height, int radius, bool horizontal)
+    /// <summary>The average of a window for every sum it can have: a division per channel saved.</summary>
+    private static byte[] Averages(int window)
     {
-        var window = radius * 2 + 1;
-        var outerCount = horizontal ? height : width;
-        var innerCount = horizontal ? width : height;
-
-        for (var outer = 0; outer < outerCount; outer++)
+        var averages = new byte[(window * byte.MaxValue) + 1];
+        for (var sum = 0; sum < averages.Length; sum++)
         {
-            var sumBlue = 0;
-            var sumGreen = 0;
-            var sumRed = 0;
+            averages[sum] = (byte)(sum / window);
+        }
+
+        return averages;
+    }
+
+    private static void BlurAcross(byte[] source, byte[] destination, int width, int height, int radius, byte[] averages) =>
+        RowBands.Run(height, width, (from, to) =>
+        {
+            for (var y = from; y < to; y++)
+            {
+                var line = source.AsSpan(y * width * 4, width * 4);
+                var output = destination.AsSpan(y * width * 4, width * 4);
+                var sumBlue = 0;
+                var sumGreen = 0;
+                var sumRed = 0;
+
+                for (var offset = -radius; offset <= radius; offset++)
+                {
+                    var index = Math.Clamp(offset, 0, width - 1) * 4;
+                    sumBlue += line[index];
+                    sumGreen += line[index + 1];
+                    sumRed += line[index + 2];
+                }
+
+                for (var x = 0; x < width; x++)
+                {
+                    var target = x * 4;
+                    output[target] = averages[sumBlue];
+                    output[target + 1] = averages[sumGreen];
+                    output[target + 2] = averages[sumRed];
+                    output[target + 3] = byte.MaxValue;
+
+                    var leaving = Math.Max(x - radius, 0) * 4;
+                    var entering = Math.Min(x + radius + 1, width - 1) * 4;
+                    sumBlue += line[entering] - line[leaving];
+                    sumGreen += line[entering + 1] - line[leaving + 1];
+                    sumRed += line[entering + 2] - line[leaving + 2];
+                }
+            }
+        });
+
+    /// <summary>
+    /// The same pass down the columns, a whole row at a time: one column after another
+    /// would step a full row of the region between every two pixels it reads.
+    /// </summary>
+    private static void BlurDown(byte[] source, byte[] destination, int width, int height, int radius, byte[] averages) =>
+        RowBands.Run(width, height, (from, to) =>
+        {
+            var start = from * 4;
+            var length = (to - from) * 4;
+            var sums = new int[length];
 
             for (var offset = -radius; offset <= radius; offset++)
             {
-                var index = OffsetOf(outer, Math.Clamp(offset, 0, innerCount - 1), width, horizontal);
-                sumBlue += source[index];
-                sumGreen += source[index + 1];
-                sumRed += source[index + 2];
+                var line = source.AsSpan((Math.Clamp(offset, 0, height - 1) * width * 4) + start, length);
+                for (var index = 0; index < line.Length; index++)
+                {
+                    sums[index] += line[index];
+                }
             }
 
-            for (var inner = 0; inner < innerCount; inner++)
+            for (var y = 0; y < height; y++)
             {
-                var target = OffsetOf(outer, inner, width, horizontal);
-                destination[target] = (byte)(sumBlue / window);
-                destination[target + 1] = (byte)(sumGreen / window);
-                destination[target + 2] = (byte)(sumRed / window);
-                destination[target + 3] = byte.MaxValue;
-
-                var leaving = OffsetOf(outer, Math.Clamp(inner - radius, 0, innerCount - 1), width, horizontal);
-                var entering = OffsetOf(outer, Math.Clamp(inner + radius + 1, 0, innerCount - 1), width, horizontal);
-                sumBlue += source[entering] - source[leaving];
-                sumGreen += source[entering + 1] - source[leaving + 1];
-                sumRed += source[entering + 2] - source[leaving + 2];
+                var output = destination.AsSpan((y * width * 4) + start, length);
+                var leaving = source.AsSpan((Math.Max(y - radius, 0) * width * 4) + start, length);
+                var entering = source.AsSpan((Math.Min(y + radius + 1, height - 1) * width * 4) + start, length);
+                for (var index = 0; index < output.Length; index++)
+                {
+                    output[index] = averages[sums[index]];
+                    sums[index] += entering[index] - leaving[index];
+                }
             }
-        }
-    }
-
-    private static int OffsetOf(int outer, int inner, int width, bool horizontal)
-    {
-        return horizontal
-            ? (outer * width + inner) * 4
-            : (inner * width + outer) * 4;
-    }
+        });
 
     private static byte[] ExtractRegion(byte[] pixels, int frameWidth, int left, int top, int width, int height)
     {
@@ -481,10 +522,11 @@ public static class PixelEffects
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The frame is copied before anything is written, because the area being
+    /// What it magnifies is copied before anything is written, because the area being
     /// magnified and the circle it is drawn into are the same pixels: sampling
     /// straight from the buffer would feed the magnifier its own output and smear it
-    /// outwards.
+    /// outwards. Only the patch it can reach, not the frame, which for a scroll capture
+    /// is a hundred megabytes for a circle two hundred pixels across.
     /// </para>
     /// <para>
     /// Nearest neighbour rather than a smooth resample. A loupe over a screenshot is
@@ -515,7 +557,22 @@ public static class PixelEffects
             return;
         }
 
-        var source = ExtractRegion(bgraPixels, width, 0, 0, width, height);
+        var reach = (radius / zoom) + 1;
+        if (!TryGetBounds(
+            new CaptureRegion(centerX - reach, centerY - reach, reach * 2, reach * 2),
+            width,
+            height,
+            out var sourceLeft,
+            out var sourceTop,
+            out var sourceRight,
+            out var sourceBottom))
+        {
+            return;
+        }
+
+        var sourceWidth = sourceRight - sourceLeft;
+        var source = ExtractRegion(
+            bgraPixels, width, sourceLeft, sourceTop, sourceWidth, sourceBottom - sourceTop);
 
         for (var y = top; y < bottom; y++)
         {
@@ -530,12 +587,12 @@ public static class PixelEffects
 
                 var sampleX = (int)Math.Floor(centerX + (offsetX / zoom));
                 var sampleY = (int)Math.Floor(centerY + (offsetY / zoom));
-                if (sampleX < 0 || sampleX >= width || sampleY < 0 || sampleY >= height)
+                if (sampleX < sourceLeft || sampleX >= sourceRight || sampleY < sourceTop || sampleY >= sourceBottom)
                 {
                     continue;
                 }
 
-                var from = ((sampleY * width) + sampleX) * 4;
+                var from = (((sampleY - sourceTop) * sourceWidth) + sampleX - sourceLeft) * 4;
                 var to = ((y * width) + x) * 4;
                 source.AsSpan(from, 4).CopyTo(bgraPixels.AsSpan(to, 4));
             }

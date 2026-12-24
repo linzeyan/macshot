@@ -113,7 +113,16 @@ public static class ImageEffects
     /// Applies the adjustments and answers a new buffer, or the pixels handed in when
     /// there is nothing to do.
     /// </summary>
-    public static byte[] Apply(int width, int height, ReadOnlySpan<byte> bgraPixels, ImageEffectsOptions? options)
+    /// <param name="into">
+    /// A buffer to answer in rather than a new one, when the caller has one the right size
+    /// that nothing reads any more. What was in it does not matter.
+    /// </param>
+    public static byte[] Apply(
+        int width,
+        int height,
+        ReadOnlySpan<byte> bgraPixels,
+        ImageEffectsOptions? options,
+        byte[]? into = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(width);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(height);
@@ -126,10 +135,11 @@ public static class ImageEffects
         var resolved = (options ?? ImageEffectsOptions.Default).Normalized();
         if (resolved.IsIdentity)
         {
-            return bgraPixels.ToArray();
+            return CopyOf(bgraPixels, into);
         }
 
-        var output = bgraPixels.ToArray();
+        var sharpens = resolved.Sharpness > 0;
+        var output = CopyOf(bgraPixels, sharpens ? null : into);
 
         // Vivid is the one preset that is a pair of slider values rather than a look,
         // and macshot applies it *instead of* the sliders so the two cannot compound.
@@ -137,26 +147,56 @@ public static class ImageEffects
             ? new ImageEffectsOptions(ImageEffectPreset.None, 0, VividContrast, VividSaturation)
             : resolved;
 
-        for (var index = 0; index < output.Length; index += 4)
+        RowBands.Run(height, width, (from, to) =>
         {
-            var blue = output[index] / 255.0;
-            var green = output[index + 1] / 255.0;
-            var red = output[index + 2] / 255.0;
+            // The colour the last pixel had and the one it became. A screenshot is mostly
+            // runs of one colour, and the answer for a colour does not depend on where it is.
+            var before = -1;
+            int start = from * width * 4, newBlue = 0, newGreen = 0, newRed = 0;
 
-            (red, green, blue) = ApplyPreset(colour.Preset, red, green, blue);
-            (red, green, blue) = ApplyControls(colour, red, green, blue);
+            for (var index = start; index < to * width * 4; index += 4)
+            {
+                var colourHere = output[index] | (output[index + 1] << 8) | (output[index + 2] << 16);
+                if (colourHere == before)
+                {
+                    output[index] = (byte)newBlue;
+                    output[index + 1] = (byte)newGreen;
+                    output[index + 2] = (byte)newRed;
+                    continue;
+                }
 
-            output[index] = ToByte(blue);
-            output[index + 1] = ToByte(green);
-            output[index + 2] = ToByte(red);
+                before = colourHere;
+                var blue = output[index] / 255.0;
+                var green = output[index + 1] / 255.0;
+                var red = output[index + 2] / 255.0;
 
-            // Alpha is left alone. An adjustment is about how the picture looks, and a
-            // capture that became partly transparent could not be saved as a JPEG.
+                (red, green, blue) = ApplyPreset(colour.Preset, red, green, blue);
+                (red, green, blue) = ApplyControls(colour, red, green, blue);
+
+                output[index] = ToByte(blue);
+                output[index + 1] = ToByte(green);
+                output[index + 2] = ToByte(red);
+                (newBlue, newGreen, newRed) = (output[index], output[index + 1], output[index + 2]);
+
+                // Alpha is left alone. An adjustment is about how the picture looks, and a
+                // capture that became partly transparent could not be saved as a JPEG.
+            }
+        });
+
+        return sharpens
+            ? Sharpen(width, height, output, resolved.Sharpness, into)
+            : output;
+    }
+
+    private static byte[] CopyOf(ReadOnlySpan<byte> pixels, byte[]? into)
+    {
+        if (into is null || into.Length != pixels.Length)
+        {
+            return pixels.ToArray();
         }
 
-        return resolved.Sharpness > 0
-            ? Sharpen(width, height, output, resolved.Sharpness)
-            : output;
+        pixels.CopyTo(into);
+        return into;
     }
 
     /// <summary>
@@ -261,39 +301,59 @@ public static class ImageEffects
     /// sharpening the colour channels separately is what produces coloured fringes on
     /// the edges of text.
     /// </summary>
-    private static byte[] Sharpen(int width, int height, byte[] bgraPixels, double amount)
+    private static byte[] Sharpen(int width, int height, byte[] bgraPixels, double amount, byte[]? into)
     {
-        var output = (byte[])bgraPixels.Clone();
+        var output = CopyOf(bgraPixels, into);
 
         // The border is left as it is. A one-pixel frame is not worth the branch in the
         // inner loop, and a screenshot's outermost pixels are its window edge.
-        for (var y = 1; y < height - 1; y++)
+        RowBands.Run(height, width, (from, to) =>
         {
-            for (var x = 1; x < width - 1; x++)
+            // Three rows of lightness, moved down as the rows are: every pixel's is asked for
+            // by itself and by the four around it.
+            double[] above = new double[width], here = new double[width], below = new double[width];
+            var first = Math.Max(1, from);
+            if (first < Math.Min(height - 1, to))
             {
-                var offset = ((y * width) + x) * 4;
-                var centre = Luma(bgraPixels, offset);
-                var neighbours =
-                    Luma(bgraPixels, offset - 4)
-                    + Luma(bgraPixels, offset + 4)
-                    + Luma(bgraPixels, offset - (width * 4))
-                    + Luma(bgraPixels, offset + (width * 4));
-
-                // How much brighter this pixel is than what is around it, added back on
-                // top of itself: the edges gain, the flat areas move by nothing.
-                var boost = (centre - (neighbours / 4)) * amount;
-                if (boost == 0)
-                {
-                    continue;
-                }
-
-                output[offset] = ToByte((bgraPixels[offset] / 255.0) + boost);
-                output[offset + 1] = ToByte((bgraPixels[offset + 1] / 255.0) + boost);
-                output[offset + 2] = ToByte((bgraPixels[offset + 2] / 255.0) + boost);
+                ReadLuma(bgraPixels, width, first - 1, here);
+                ReadLuma(bgraPixels, width, first, below);
             }
-        }
+
+            for (var y = first; y < Math.Min(height - 1, to); y++)
+            {
+                (above, here, below) = (here, below, above);
+                ReadLuma(bgraPixels, width, y + 1, below);
+
+                for (var x = 1; x < width - 1; x++)
+                {
+                    var offset = ((y * width) + x) * 4;
+                    var centre = here[x];
+                    var neighbours = here[x - 1] + here[x + 1] + above[x] + below[x];
+
+                    // How much brighter this pixel is than what is around it, added back on
+                    // top of itself: the edges gain, the flat areas move by nothing.
+                    var boost = (centre - (neighbours / 4)) * amount;
+                    if (boost == 0)
+                    {
+                        continue;
+                    }
+
+                    output[offset] = ToByte((bgraPixels[offset] / 255.0) + boost);
+                    output[offset + 1] = ToByte((bgraPixels[offset + 1] / 255.0) + boost);
+                    output[offset + 2] = ToByte((bgraPixels[offset + 2] / 255.0) + boost);
+                }
+            }
+        });
 
         return output;
+    }
+
+    private static void ReadLuma(byte[] pixels, int width, int row, double[] into)
+    {
+        for (var x = 0; x < width; x++)
+        {
+            into[x] = Luma(pixels, ((row * width) + x) * 4);
+        }
     }
 
     private static double Luma(byte[] pixels, int offset) =>

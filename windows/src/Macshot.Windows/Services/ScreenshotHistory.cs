@@ -22,6 +22,10 @@ namespace Macshot.Windows.Services;
 /// <see cref="CaptureEditState"/> writes them. Null for an entry that was carrying
 /// neither, which is most of them.
 /// </param>
+/// <param name="WrittenAt">
+/// When the file was last written, which is how a picture already made of it is known to
+/// be out of date.
+/// </param>
 public sealed record HistoryEntry(
     string Path,
     DateTimeOffset TakenAt,
@@ -29,7 +33,8 @@ public sealed record HistoryEntry(
     int PixelHeight = 0,
     string? RawPath = null,
     string? NotesPath = null,
-    string? EditPath = null)
+    string? EditPath = null,
+    DateTime WrittenAt = default)
 {
     /// <summary>
     /// What the tray menu calls it, which is what macshot calls it: the size and how long
@@ -333,6 +338,33 @@ public static class ScreenshotHistory
         }
     }
 
+    /// <summary>
+    /// The capture called <paramref name="id"/> — its file name without the extension — or
+    /// null when the history no longer has one.
+    /// </summary>
+    public static HistoryEntry? Find(string id)
+    {
+        try
+        {
+            // Out of the listing rather than built into a path: the id comes from a link,
+            // and one holding a separator would name a file somewhere else.
+            return System.IO.Directory.Exists(Directory)
+                && new DirectoryInfo(Directory)
+                    .EnumerateFiles("*" + Extension)
+                    .FirstOrDefault(file => IsEntry(file) && string.Equals(
+                        Path.GetFileNameWithoutExtension(file.Name),
+                        id,
+                        StringComparison.OrdinalIgnoreCase)) is { } found
+                ? Describe(found)
+                : null;
+        }
+        catch (Exception exception)
+        {
+            DiagnosticLog.Write("Could not read the capture history", exception);
+            return null;
+        }
+    }
+
     /// <summary>Forgets everything, which is what a user asking for that expects.</summary>
     public static void Clear()
     {
@@ -363,17 +395,19 @@ public static class ScreenshotHistory
     /// which two captures in flight at once can put in the wrong order. By last edit the
     /// write time is the whole point, and the name breaks its ties for the same reason.
     /// </remarks>
-    private static IEnumerable<string> Ordered(bool byLastEdit)
+    private static IEnumerable<FileInfo> Ordered(bool byLastEdit)
     {
-        var entries = System.IO.Directory
-            .EnumerateFiles(Directory, "*" + Extension)
+        // The listing carries every file's write time, so asking each file for it again
+        // would open all of them: with nothing ever pruned that is thousands.
+        var entries = new DirectoryInfo(Directory)
+            .EnumerateFiles("*" + Extension)
             .Where(IsEntry);
 
         return byLastEdit
             ? entries
-                .OrderByDescending(File.GetLastWriteTimeUtc)
-                .ThenByDescending(Path.GetFileName, StringComparer.Ordinal)
-            : entries.OrderByDescending(Path.GetFileName, StringComparer.Ordinal);
+                .OrderByDescending(file => file.LastWriteTimeUtc)
+                .ThenByDescending(file => file.Name, StringComparer.Ordinal)
+            : entries.OrderByDescending(file => file.Name, StringComparer.Ordinal);
     }
 
     /// <summary>
@@ -385,16 +419,17 @@ public static class ScreenshotHistory
     /// format cannot parse — and it also keeps anything else that has found its way into
     /// the folder from being offered as a past capture.
     /// </remarks>
-    private static bool IsEntry(string path) => DateTimeOffset.TryParseExact(
-        Path.GetFileNameWithoutExtension(path),
+    private static bool IsEntry(FileInfo file) => DateTimeOffset.TryParseExact(
+        Path.GetFileNameWithoutExtension(file.Name),
         NameFormat,
         CultureInfo.InvariantCulture,
         DateTimeStyles.AssumeLocal,
         out _);
 
     /// <summary>One entry, with whatever was archived beside it.</summary>
-    private static HistoryEntry Describe(string path)
+    private static HistoryEntry Describe(FileInfo file)
     {
+        var path = file.FullName;
         var stem = Path.Combine(Directory, Path.GetFileNameWithoutExtension(path));
         var raw = stem + RawSuffix;
         var notes = stem + NotesSuffix;
@@ -406,8 +441,15 @@ public static class ScreenshotHistory
 
         return File.Exists(raw) && File.Exists(notes)
             ? new HistoryEntry(
-                path, TakenAt(path), width, height, raw, notes, File.Exists(edit) ? edit : null)
-            : new HistoryEntry(path, TakenAt(path), width, height);
+                path,
+                TakenAt(path),
+                width,
+                height,
+                raw,
+                notes,
+                File.Exists(edit) ? edit : null,
+                file.LastWriteTimeUtc)
+            : new HistoryEntry(path, TakenAt(path), width, height, WrittenAt: file.LastWriteTimeUtc);
     }
 
     /// <summary>
@@ -449,11 +491,16 @@ public static class ScreenshotHistory
     /// </remarks>
     private static void Prune(CaptureSettings settings)
     {
-        foreach (var path in Ordered(settings.HistoryOrderByLastEdit).Skip(settings.EffectiveHistorySize))
+        if (settings.HistoryUnlimited)
+        {
+            return;
+        }
+
+        foreach (var file in Ordered(settings.HistoryOrderByLastEdit).Skip(settings.EffectiveHistorySize))
         {
             try
             {
-                Erase(path);
+                Erase(file.FullName);
             }
             catch (Exception)
             {

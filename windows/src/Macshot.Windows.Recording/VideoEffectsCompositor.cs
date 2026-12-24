@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
 using Macshot.Windows.Core.Capture;
@@ -5,7 +6,6 @@ using Macshot.Windows.Core.Imaging;
 
 // Imported rather than qualified for the same reason as in ScreenRecorder: inside
 // namespace Macshot.Windows the name "Windows" binds to Macshot.Windows.
-using Windows.Graphics.Imaging;
 using Windows.Media.Core;
 using Windows.Media.Editing;
 using Windows.Media.MediaProperties;
@@ -56,10 +56,9 @@ public sealed record VideoCaption(VideoTextSegment Segment, FrameOverlay.VideoCa
 /// </para>
 /// <para>
 /// <strong>What is used instead.</strong> Both halves of a manual pipeline are already
-/// shipping in this port and are ordinary SDK types that need no activation by name:
-/// <see cref="GifExporter"/> reads a finished recording frame by frame through
-/// <see cref="MediaComposition.GetThumbnailAsync"/>, and <see cref="ScreenRecorder"/>
-/// writes an MP4 by feeding a <see cref="MediaStreamSource"/> to a
+/// shipping in this port and need no activation by name: <see cref="RecordingFrames"/> reads
+/// a finished recording frame by frame, and <see cref="ScreenRecorder"/> writes an MP4 by
+/// feeding a <see cref="MediaStreamSource"/> to a
 /// <see cref="MediaTranscoder"/>. This file is those two joined end to end, with
 /// <see cref="VideoTimeline"/> deciding which source instant each output frame comes from
 /// and <see cref="FrameZoom"/>, <see cref="FrameCensor"/> and <see cref="FrameOverlay"/>
@@ -86,14 +85,9 @@ public sealed record VideoCaption(VideoTextSegment Segment, FrameOverlay.VideoCa
 /// processing.
 /// </para>
 /// <para>
-/// <strong>What it costs.</strong> Every frame of the export is decoded by seeking to it,
-/// which is what <see cref="GifExporter"/> already pays and why a GIF export reports
-/// progress. An effects export pays it at the recording's own frame rate rather than a
-/// GIF's, so it is several times slower than the trim-only path — which is why the
-/// trim-only path is still taken whenever the band is holding nothing that needs this.
-/// The plural <c>GetThumbnailsAsync</c> would be the faster call and is not usable: it
-/// returns the first frame whatever timestamps it is given (WindowsAppSDK issue 5049),
-/// which is a second reason beyond the one <see cref="GifExporter"/> already records.
+/// <strong>What it costs.</strong> Every frame is decoded, drawn on here and encoded again,
+/// where the trim-only path leaves all of it to the platform — which is why that path is
+/// still taken whenever the band is holding nothing that needs this.
 /// </para>
 /// <para>
 /// Exercised end to end by <c>Macshot.Windows.Recording.Tests</c>, which synthesizes a
@@ -290,18 +284,17 @@ public static class VideoEffectsCompositor
         int bitrate,
         IProgress<double>? progress)
     {
-        var composition = new MediaComposition();
-
-        // The whole clip, untrimmed. A segment's times are on the source clock so that it
-        // survives the trim handles being dragged under it, and seeking into an untrimmed
-        // composition is what keeps those two clocks the same one.
-        composition.Clips.Add(await MediaClip.CreateFromFileAsync(source));
-
         var interval = TimeSpan.FromSeconds(1.0 / frameRate);
         var total = Math.Max(1, (int)Math.Round(outputSeconds * frameRate));
         var written = 0;
-        var reader = new FrameReader(composition, sourceWidth, sourceHeight);
         Exception? failure = null;
+
+        using var reader = await Task.Run(() => new RecordingFrames(source.Path, sourceWidth, sourceHeight));
+        byte[]? drawn = null;
+
+        // The frames the encoder is done with, to be written over: it holds a few at a time,
+        // and a new one for each was a display's worth of garbage thirty times a second.
+        var spare = new ConcurrentBag<byte[]>();
 
         var stream = new MediaStreamSource(new VideoStreamDescriptor(
             VideoEncodingProperties.CreateUncompressed(
@@ -315,11 +308,15 @@ public static class VideoEffectsCompositor
             // walks it from the start — and admitting to seeking would mean answering a
             // seek request by re-deriving the frame index from a timestamp for no gain.
             CanSeek = false,
+
+            // Three seconds by default, which is for a stream that can fall behind. These are
+            // uncompressed, so at a 2038x1588 recording's size it is over a gigabyte of them.
+            BufferTime = TimeSpan.Zero,
         };
 
         stream.Starting += (_, args) => args.Request.SetActualStartPosition(TimeSpan.Zero);
 
-        stream.SampleRequested += async (_, args) =>
+        stream.SampleRequested += (_, args) =>
         {
             var request = args.Request;
             var deferral = request.GetDeferral();
@@ -334,7 +331,7 @@ public static class VideoEffectsCompositor
                 }
 
                 var at = written * interval;
-                var pixels = await FrameAtAsync(
+                var pixels = FrameAt(
                     reader,
                     map,
                     effects,
@@ -343,7 +340,8 @@ public static class VideoEffectsCompositor
                     sourceWidth,
                     sourceHeight,
                     outputWidth,
-                    outputHeight);
+                    outputHeight,
+                    ref drawn);
 
                 // Flipped for the same reason ScreenRecorder flips what it hands over:
                 // Media Foundation reads an uncompressed RGB type from the bottom row up,
@@ -351,9 +349,10 @@ public static class VideoEffectsCompositor
                 // rectangles the censors and captions were placed in. Missing it made
                 // every effects export upside down, which no preview shows because the
                 // preview plays the source rather than the buffer.
-                var sample = MediaStreamSample.CreateFromBuffer(
-                    FrameTransforms.FlipVertical(outputWidth, outputHeight, pixels).AsBuffer(),
-                    at);
+                var flipped = spare.TryTake(out var used) ? used : new byte[pixels.Length];
+                FrameTransforms.FlipVerticalInto(outputWidth, outputHeight, pixels, flipped);
+                var sample = MediaStreamSample.CreateFromBuffer(flipped.AsBuffer(), at);
+                sample.Processed += (_, _) => spare.Add(flipped);
 
                 // Said rather than left to the encoder to infer: an uncompressed stream
                 // carries no timing of its own, and samples with no duration are written
@@ -416,8 +415,8 @@ public static class VideoEffectsCompositor
     /// The frame the exported file shows at <paramref name="outputSeconds"/>, with
     /// everything the band asks for already applied, as BGRA bytes at the output size.
     /// </summary>
-    private static async Task<byte[]> FrameAtAsync(
-        FrameReader reader,
+    private static byte[] FrameAt(
+        RecordingFrames reader,
         IReadOnlyList<VideoTimeMapEntry> map,
         VideoEffects effects,
         IReadOnlyList<VideoCaption> captions,
@@ -425,20 +424,30 @@ public static class VideoEffectsCompositor
         int sourceWidth,
         int sourceHeight,
         int outputWidth,
-        int outputHeight)
+        int outputHeight,
+        ref byte[]? drawn)
     {
         var at = VideoTimeline.SourceAt(map, outputSeconds);
-        var read = await reader.ReadAsync(at);
+        var read = reader.At(at);
         var crop = CropAt(effects, at, sourceWidth, sourceHeight);
 
-        var frame = FrameZoom.Sample(read.Pixels, sourceWidth, sourceHeight, crop, outputWidth, outputHeight);
+        var frame = FrameZoom.Sample(
+            read, sourceWidth, sourceHeight, crop, outputWidth, outputHeight, drawn);
 
-        // FrameZoom hands the buffer straight back when nothing about the frame changes,
-        // which during a freeze would mean drawing the censor into the very frame the next
-        // output frame is about to reuse — each one darker than the last.
-        if (read.Reused && ReferenceEquals(frame, read.Pixels))
+        // FrameZoom hands the buffer straight back when nothing about the frame changes, and
+        // it is the reader's: during a freeze, or over a still screen, it is also the next
+        // output frame's, and a censor drawn into it would be drawn into again — each one
+        // darker than the last.
+        if (!ReferenceEquals(frame, read))
         {
-            frame = (byte[])read.Pixels.Clone();
+            drawn = frame;
+        }
+        else if (effects.Censors.Any(censor => censor.OpacityAt(at) > 0)
+            || captions.Any(caption => caption.Segment.OpacityAt(at) > 0))
+        {
+            drawn ??= new byte[read.Length];
+            read.CopyTo(drawn, 0);
+            frame = drawn;
         }
 
         foreach (var censor in effects.Censors)
@@ -803,73 +812,5 @@ public static class VideoEffectsCompositor
         profile.Video.FrameRate.Numerator = (uint)frameRate;
         profile.Video.FrameRate.Denominator = 1;
         return profile;
-    }
-
-    /// <summary>What <see cref="FrameReader.ReadAsync"/> hands back.</summary>
-    /// <remarks>
-    /// <see cref="Reused"/> is not a detail of the cache: it tells the caller the buffer
-    /// belongs to the reader rather than to it, and that drawing on it in place would
-    /// corrupt the next frame as well as this one.
-    /// </remarks>
-    private readonly record struct DecodedFrame(byte[] Pixels, bool Reused);
-
-    /// <summary>
-    /// Fetches source frames by timestamp, and does not fetch the same one twice running.
-    /// </summary>
-    /// <remarks>
-    /// The cache is there for the freeze effect and pays for itself only there: a hold of
-    /// macshot's longest, thirty seconds, is nine hundred output frames all showing the
-    /// same instant, and seeking to it nine hundred times would make a one-second edit the
-    /// slowest thing in the editor.
-    /// </remarks>
-    private sealed class FrameReader(MediaComposition composition, int width, int height)
-    {
-        /// <summary>
-        /// How near two requests have to be to be the same frame. Half a frame at 120fps,
-        /// which is the fastest this port records, so no two genuinely different frames
-        /// are ever collapsed into one.
-        /// </summary>
-        private const double SameFrame = 1.0 / 240;
-
-        private byte[]? _cached;
-        private double _cachedAt;
-
-        public async Task<DecodedFrame> ReadAsync(double at)
-        {
-            if (_cached is { } cached && Math.Abs(at - _cachedAt) < SameFrame)
-            {
-                return new DecodedFrame(cached, true);
-            }
-
-            // NearestFrame rather than the nearest key frame, as in GifExporter: key frames
-            // in a screen recording can be seconds apart, and an export sampled at them
-            // would hold still and then jump.
-            using var thumbnail = await composition.GetThumbnailAsync(
-                TimeSpan.FromSeconds(at),
-                width,
-                height,
-                VideoFramePrecision.NearestFrame);
-
-            var decoder = await BitmapDecoder.CreateAsync(thumbnail);
-            var frame = await decoder.GetPixelDataAsync(
-                BitmapPixelFormat.Bgra8,
-
-                // As everywhere else this port encodes a capture: the alpha byte is
-                // undefined, and honouring it would punch holes in the picture.
-                BitmapAlphaMode.Ignore,
-
-                // Scaled here as well as at the thumbnail, because a thumbnail is fitted
-                // inside what it is asked for and comes back short on one edge for any
-                // aspect ratio that does not match. Every sample must be the size the
-                // stream declared.
-                new BitmapTransform { ScaledWidth = (uint)width, ScaledHeight = (uint)height },
-                ExifOrientationMode.IgnoreExifOrientation,
-                ColorManagementMode.DoNotColorManage);
-
-            _cached = frame.DetachPixelData();
-            _cachedAt = at;
-
-            return new DecodedFrame(_cached, false);
-        }
     }
 }

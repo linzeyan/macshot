@@ -235,6 +235,7 @@ public sealed class CaptureController : IDisposable
     private CancellationTokenSource? _recording;
 
     private bool _reportedCaptureFallback;
+    private bool _collectionQueued;
     private bool _disposed;
 
     /// <param name="startupUrl">
@@ -510,14 +511,7 @@ public sealed class CaptureController : IDisposable
     /// </remarks>
     private async Task EditPastCaptureAsync(string id)
     {
-        var entry = ScreenshotHistory
-            .Recent(int.MaxValue, _settings.Current)
-            .FirstOrDefault(past => string.Equals(
-                Path.GetFileNameWithoutExtension(past.Path),
-                id,
-                StringComparison.OrdinalIgnoreCase));
-
-        if (entry is null)
+        if (ScreenshotHistory.Find(id) is not { } entry)
         {
             FailureReport.Notice(
                 _messageWindow.Handle,
@@ -993,6 +987,7 @@ public sealed class CaptureController : IDisposable
         var origin = new CapturePoint(frame.VirtualX, frame.VirtualY);
         var monitor = displays.Layout.MonitorAt(origin) ?? displays.Layout.Primary;
         await DeliverAsync(frame.WithScale(monitor.Scale));
+        CollectWhenIdle("a whole-desktop capture");
     }
 
     /// <summary>
@@ -1250,8 +1245,11 @@ public sealed class CaptureController : IDisposable
         switch (completion.Outcome)
         {
             case CaptureOutcome.Copy:
-                await ImageDelivery.CopyToClipboardAsync(frame);
-                CaptureSound.Play(settings.PlayCaptureSound);
+                if (await TryCopyAsync(frame))
+                {
+                    CaptureSound.Play(settings.PlayCaptureSound);
+                }
+
                 break;
 
             case CaptureOutcome.Save:
@@ -1368,10 +1366,7 @@ public sealed class CaptureController : IDisposable
                 + $"clipboard {settings.CopyToClipboard}, save {settings.AutoSave}, "
                 + $"thumbnail {settings.ShowThumbnail}, history {settings.HistorySize}");
 
-        if (settings.CopyToClipboard)
-        {
-            await ImageDelivery.CopyToClipboardAsync(frame);
-        }
+        var copied = settings.CopyToClipboard && await TryCopyAsync(frame);
 
         if (settings.AutoSave)
         {
@@ -1397,7 +1392,7 @@ public sealed class CaptureController : IDisposable
 
         // Once for the capture rather than once per destination: saving and copying the
         // same picture is one thing happening, and it should sound like one.
-        if (settings.CopyToClipboard || settings.AutoSave)
+        if (copied || settings.AutoSave)
         {
             CaptureSound.Play(settings.PlayCaptureSound);
         }
@@ -1440,6 +1435,29 @@ public sealed class CaptureController : IDisposable
     }
 
     /// <summary>
+    /// Copies a capture that is still being delivered, or says why it could not and lets the
+    /// rest of the delivery go on.
+    /// </summary>
+    /// <remarks>
+    /// Another program holding the clipboard open is no reason to lose the capture: it is
+    /// still to be saved, kept in the history and shown. The message is posted because it
+    /// stays up until it is answered, and the rest should not wait for that.
+    /// </remarks>
+    private async Task<bool> TryCopyAsync(CapturedFrame frame)
+    {
+        try
+        {
+            await ImageDelivery.CopyToClipboardAsync(frame);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            Post(() => Task.FromException(exception));
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Offers a capture in a floating panel, stacked above whatever is already there.
     /// </summary>
     /// <remarks>
@@ -1478,6 +1496,13 @@ public sealed class CaptureController : IDisposable
         {
             _thumbnails.Remove(thumbnail);
             Restack();
+
+            // The capture's own collection ran while this panel was still holding it, so
+            // the last panel to go is what leaves nothing on screen holding any.
+            if (_thumbnails.Count == 0)
+            {
+                CollectWhenIdle("the last thumbnail");
+            }
         };
 
         _thumbnails.Add(thumbnail);
@@ -1565,7 +1590,11 @@ public sealed class CaptureController : IDisposable
 
         // Tracked so quitting takes the always-on-top windows with it instead of
         // leaving them stranded over everything else.
-        pin.Closed += (_, _) => _pins.Remove(pin);
+        pin.Closed += (_, _) =>
+        {
+            _pins.Remove(pin);
+            CollectWhenIdle("a pin");
+        };
         _pins.Add(pin);
         await pin.ShowPinnedAsync();
     }
@@ -2013,6 +2042,8 @@ public sealed class CaptureController : IDisposable
             {
                 _history = null;
             }
+
+            CollectWhenIdle("the history panel");
         };
 
         _history = history;
@@ -2248,6 +2279,10 @@ public sealed class CaptureController : IDisposable
         // it is taken with no overlay up, so it never passed through the phase every other
         // capture does on the way here.
         await DeliverAsync(result.Frame.WithScale(monitor.Scale), pass: AnnotationPass.Owed);
+
+        // The page as it was stitched, row by row, and every frame of it: as much again as
+        // the picture itself, and an editor left open over it collects nothing on its own.
+        CollectWhenIdle("a scroll capture");
     }
 
     /// <summary>
@@ -2973,6 +3008,10 @@ public sealed class CaptureController : IDisposable
             {
                 _addingTo = null;
             }
+
+            // Three or four copies of the picture, which for one opened from a file is
+            // whatever size the file is: a 4K one left 120MB behind on every close.
+            CollectWhenIdle("the editor");
         };
 
         _editor = editor;
@@ -3087,13 +3126,34 @@ public sealed class CaptureController : IDisposable
     /// machine that could be reached; the ones that matter from here on are on machines
     /// that cannot be, and this is the only place they are written down.
     /// </param>
-    private void CollectWhenIdle(string after) => Post(async () =>
+    private void CollectWhenIdle(string after)
+    {
+        // Closing a column of panels asks once for each, and one collection answers them all.
+        if (_collectionQueued || _disposed)
+        {
+            return;
+        }
+
+        _collectionQueued = true;
+        Post(() =>
+        {
+            _collectionQueued = false;
+            return CollectAsync(after);
+        });
+    }
+
+    private async Task CollectAsync(string after)
     {
         var before = MemorySnapshot.Take();
         var compacting = before.IsWorthCompacting;
 
         void Collect()
         {
+            // Asked again each time: what the first one found too much to compact is often
+            // only waiting on a finalizer, and with that gone it is cheap. Left at the first
+            // answer, a video export kept 1.4GB committed around 15MB alive.
+            compacting = MemorySnapshot.Take().IsWorthCompacting;
+
             // One collection only: the runtime puts this back to Default as soon as the
             // blocking gen-2 below has run, so it cannot reach a collection somebody else
             // asked for.
@@ -3160,7 +3220,7 @@ public sealed class CaptureController : IDisposable
         // says nothing. A number that does not fall back towards zero is the signature of
         // the leak this app has already had once. See LiveSurfaces.
         DiagnosticLog.Debug($"still alive: {LiveSurfaces.Shared.Census()}");
-    });
+    }
 
     private void Post(Func<Task> action)
     {

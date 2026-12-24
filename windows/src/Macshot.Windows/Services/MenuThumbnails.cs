@@ -13,11 +13,11 @@ namespace Macshot.Windows.Services;
 /// by reading their dimensions.
 /// </para>
 /// <para>
-/// GDI+ rather than the imaging stack the rest of the app decodes with. A tray menu is
-/// built inside <c>WM_RBUTTONUP</c>, where nothing can be awaited — and
+/// GDI+ rather than the imaging stack the rest of the app decodes with. A tray menu's
+/// submenu is filled in inside <c>WM_INITMENUPOPUP</c>, where nothing can be awaited — and
 /// <c>Windows.Graphics.Imaging</c> is asynchronous all the way down. GDI+ ships with
-/// Windows, decodes and scales in one synchronous call, and hands back the
-/// <c>HBITMAP</c> a menu item wants anyway.
+/// Windows, decodes and scales in one synchronous call that any thread can make, and hands
+/// back the <c>HBITMAP</c> a menu item wants anyway.
 /// </para>
 /// <para>
 /// Nothing is cached. <see cref="MenuIcons"/> keeps its glyphs forever because eighteen

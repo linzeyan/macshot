@@ -17,6 +17,7 @@ using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Graphics.Imaging;
 using Windows.Storage;
+using Windows.Storage.Streams;
 using Windows.System;
 using Windows.UI;
 
@@ -71,6 +72,12 @@ public sealed record HistoryRequest(HistoryEntry Entry, HistoryAction Action);
 public sealed partial class HistoryWindow : Window
 {
     /// <summary>
+    /// How many thumbnails are decoded at once. Decoding is most of what opening the panel
+    /// takes, and a full-size capture is about 25 ms of it.
+    /// </summary>
+    private const int Decoders = 4;
+
+    /// <summary>
     /// How many captures the panel shows. Deep enough to cover more than the tray menu's
     /// handful, shallow enough that opening it does not decode a hundred images.
     /// </summary>
@@ -96,6 +103,12 @@ public sealed partial class HistoryWindow : Window
     private readonly SettingsStore _settings;
     private readonly List<HistoryTile> _tiles = [];
     private string _filter = FilterNames[0];
+
+    /// <summary>
+    /// Which reading of the history is the current one. A reading that finds itself
+    /// overtaken — by another, or by the panel closing — stops where it is.
+    /// </summary>
+    private int _reading;
 
     /// <summary>
     /// Set while a drag or a save dialog is in hand. The panel closes when it loses
@@ -127,6 +140,7 @@ public sealed partial class HistoryWindow : Window
         BuildFilters();
 
         Activated += HistoryWindow_Activated;
+        Closed += (_, _) => Release();
     }
 
     /// <summary>Raised with the capture the user picked and what they asked for.</summary>
@@ -156,19 +170,87 @@ public sealed partial class HistoryWindow : Window
     /// <summary>
     /// Reads the history off disk and draws whatever the current tab admits.
     /// </summary>
+    /// <remarks>
+    /// The first reading puts each card up as its picture arrives: sixty full-size captures
+    /// are over two seconds of decoding, and the panel used to stand empty for all of it. A
+    /// later one — a capture was turned — swaps the whole row at once, so the strip does
+    /// not empty and refill under the pointer, and takes every picture that has not changed
+    /// from the row it replaces.
+    /// </remarks>
     private async Task ReloadAsync()
     {
-        _tiles.Clear();
+        var reading = ++_reading;
+        var first = _tiles.Count == 0;
+        var settings = _settings.Current;
+        var entries = await Task.Run(() => ScreenshotHistory.Recent(Depth, settings));
 
-        foreach (var entry in ScreenshotHistory.Recent(Depth, _settings.Current))
+        if (reading != _reading)
         {
-            if (await LoadTileAsync(entry) is { } tile)
+            return;
+        }
+
+        using var decoders = new SemaphoreSlim(Decoders);
+        var kept = _tiles.ToDictionary(tile => tile.Entry.Path, StringComparer.OrdinalIgnoreCase);
+        var loading = entries
+            .Select(entry => kept.TryGetValue(entry.Path, out var tile) && tile.Entry.WrittenAt == entry.WrittenAt
+                ? Task.FromResult<HistoryTile?>(tile)
+                : LoadTileAsync(entry, decoders, () => reading == _reading))
+            .ToList();
+
+        // Every one of them is waited for even when the reading has been overtaken: each
+        // holds the semaphore above, and a picture nobody will show is still to be released.
+        var tiles = new List<HistoryTile>(loading.Count);
+        foreach (var load in loading)
+        {
+            if (await load is not { } tile)
+            {
+                continue;
+            }
+
+            tiles.Add(tile);
+            if (first && reading == _reading)
             {
                 _tiles.Add(tile);
+                if (Matches(_filter, tile.Entry))
+                {
+                    Cards.Children.Add(BuildCard(tile));
+                }
             }
         }
 
+        if (reading != _reading)
+        {
+            foreach (var tile in tiles.Except(_tiles).Except(kept.Values))
+            {
+                tile.Dispose();
+            }
+
+            return;
+        }
+
+        if (first)
+        {
+            ShowRow(Cards.Children.Count > 0);
+            return;
+        }
+
+        var replaced = _tiles.Except(tiles).ToList();
+        _tiles.Clear();
+        _tiles.AddRange(tiles);
         Draw();
+        replaced.ForEach(tile => tile.Dispose());
+    }
+
+    /// <summary>
+    /// Gives the pictures back as the panel closes, rather than whenever the window that
+    /// held them is collected.
+    /// </summary>
+    private void Release()
+    {
+        _reading++;
+        Cards.Children.Clear();
+        _tiles.ForEach(tile => tile.Dispose());
+        _tiles.Clear();
     }
 
     /// <summary>
@@ -185,8 +267,13 @@ public sealed partial class HistoryWindow : Window
             Cards.Children.Add(BuildCard(tile));
         }
 
-        Row.Visibility = shown.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        EmptyText.Visibility = shown.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        ShowRow(shown.Count > 0);
+    }
+
+    private void ShowRow(bool any)
+    {
+        Row.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
+        EmptyText.Visibility = any ? Visibility.Collapsed : Visibility.Visible;
     }
 
     /// <summary>
@@ -628,8 +715,10 @@ public sealed partial class HistoryWindow : Window
     private void Forget(HistoryEntry entry)
     {
         ScreenshotHistory.Forget(entry.Path);
-        _tiles.RemoveAll(tile => tile.Entry.Path == entry.Path);
+        var gone = _tiles.Where(tile => tile.Entry.Path == entry.Path).ToList();
+        _tiles.RemoveAll(gone.Contains);
         Draw();
+        gone.ForEach(tile => tile.Dispose());
     }
 
     /// <summary>
@@ -716,15 +805,25 @@ public sealed partial class HistoryWindow : Window
     /// as a broken card: the panel is for choosing between pictures, and a blank square
     /// is not one to choose.
     /// </remarks>
-    private static async Task<HistoryTile?> LoadTileAsync(HistoryEntry entry)
+    private static async Task<HistoryTile?> LoadTileAsync(
+        HistoryEntry entry,
+        SemaphoreSlim decoders,
+        Func<bool> wanted)
     {
+        await decoders.WaitAsync();
+
         try
         {
-            // Shared read, because a capture may well be open in whatever the machine
-            // shows PNGs with, and refusing to show it for that reason would be a failure
-            // the user cannot act on.
-            using var file = new FileStream(entry.Path, FileMode.Open, FileAccess.Read, FileShare.Read);
-            var stream = file.AsRandomAccessStream();
+            if (!wanted())
+            {
+                return null;
+            }
+
+            // Windows' own stream rather than a FileStream wrapped for WinRT, which every few
+            // kilobytes the decoder asks for would have to go through managed code to reach:
+            // 41 ms a 4K capture instead of 15. It shares the file with other readers, as a
+            // capture may well be open in whatever the machine shows PNGs with.
+            using var stream = await FileRandomAccessStream.OpenAsync(entry.Path, FileAccessMode.Read);
 
             // The header, for the size the card reports. The decoded bitmap is card-sized
             // and cannot answer it: its PixelWidth is what it was shrunk to.
@@ -732,9 +831,24 @@ public sealed partial class HistoryWindow : Window
             var width = (int)decoder.OrientedPixelWidth;
             var height = (int)decoder.OrientedPixelHeight;
 
-            stream.Seek(0);
-            var thumbnail = new BitmapImage { DecodePixelWidth = ThumbnailWidth };
-            await thumbnail.SetSourceAsync(stream);
+            // Scaled by the decoder and handed over as pixels. A BitmapImage keeps the file
+            // it was given for as long as it lives, whatever size it was told to decode to,
+            // and sixty 4K captures of that were 330MB a panel.
+            var scale = Math.Min(1, ThumbnailWidth / (double)width);
+            using var small = await decoder.GetSoftwareBitmapAsync(
+                BitmapPixelFormat.Bgra8,
+                BitmapAlphaMode.Premultiplied,
+                new BitmapTransform
+                {
+                    ScaledWidth = (uint)Math.Max(1, Math.Round(decoder.PixelWidth * scale)),
+                    ScaledHeight = (uint)Math.Max(1, Math.Round(decoder.PixelHeight * scale)),
+                    InterpolationMode = BitmapInterpolationMode.Fant,
+                },
+                ExifOrientationMode.RespectExifOrientation,
+                ColorManagementMode.DoNotColorManage);
+
+            var thumbnail = new SoftwareBitmapSource();
+            await thumbnail.SetBitmapAsync(small);
 
             return new HistoryTile(entry, thumbnail, $"{width} x {height}  ·  {Age(entry.TakenAt)}");
         }
@@ -742,6 +856,10 @@ public sealed partial class HistoryWindow : Window
         {
             DiagnosticLog.Write($"Could not show '{entry.Path}' in the history panel", exception);
             return null;
+        }
+        finally
+        {
+            decoders.Release();
         }
     }
 
@@ -763,12 +881,26 @@ public sealed partial class HistoryWindow : Window
 }
 
 /// <summary>One capture in the history panel: the picture, and what is written under it.</summary>
-internal sealed class HistoryTile(HistoryEntry entry, BitmapImage thumbnail, string caption)
+internal sealed class HistoryTile(HistoryEntry entry, SoftwareBitmapSource thumbnail, string caption) : IDisposable
 {
+    private bool _disposed;
+
     public HistoryEntry Entry { get; } = entry;
 
-    public BitmapImage Thumbnail { get; } = thumbnail;
+    public SoftwareBitmapSource Thumbnail { get; } = thumbnail;
 
     /// <summary>The size in pixels and the age, as macshot writes them.</summary>
     public string Caption { get; } = caption;
+
+    /// <summary>
+    /// Once, however many of the panel's readings the tile took part in.
+    /// </summary>
+    public void Dispose()
+    {
+        if (!_disposed)
+        {
+            _disposed = true;
+            Thumbnail.Dispose();
+        }
+    }
 }
