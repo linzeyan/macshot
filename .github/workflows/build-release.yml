@@ -40,7 +40,8 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 10.0.403
+      - run: echo '{"sdk":{"version":"10.0.403","rollForward":"disable"}}' > global.json
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -95,7 +96,8 @@ jobs:
 
       - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 10.0.403
+      - run: echo '{"sdk":{"version":"10.0.403","rollForward":"disable"}}' > global.json
 
       # AVIF is written by windows/native/macshot-avif, a Rust cdylib the project builds
       # during publish, so a Rust toolchain is as much a build dependency here as the .NET
