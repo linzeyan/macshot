@@ -12,6 +12,9 @@ on:
         description: 'Tag to build (e.g. v3.8.0-beta.2)'
         required: true
 
+permissions:
+  contents: read
+
 jobs:
   changes:
     if: github.ref_type == 'tag'
@@ -38,6 +41,8 @@ jobs:
 
   release:
     needs: changes
+    permissions:
+      contents: write
     if: ${{ !failure() && !cancelled() }}
     runs-on: macos-26        # Xcode 26 + macOS 26 SDK (needed for NSGlassEffectView / Liquid Glass)
     timeout-minutes: 60
