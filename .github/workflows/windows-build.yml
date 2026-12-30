@@ -36,6 +36,9 @@ on:
       - '!windows/build.ps1'
       - .github/workflows/windows-build.yml
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
@@ -49,8 +52,9 @@ jobs:
       # The AVIF encoder is a Rust cdylib built from windows/native/macshot-avif as part
       # of the project, so the toolchain is a build dependency. Installed rather than
       # assumed, for the same reason it is in build-release.yml.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
       - run: dotnet build windows/Macshot.Windows.sln --configuration Release --warnaserror

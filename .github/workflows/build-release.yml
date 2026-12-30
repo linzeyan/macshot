@@ -61,8 +61,9 @@ jobs:
           dotnet-version: 10.0.403
       - run: echo '{"sdk":{"version":"10.0.403","rollForward":"disable"}}' > global.json
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: x86_64-pc-windows-msvc
 
       - run: dotnet build windows/Macshot.Windows.sln --configuration Release --warnaserror
@@ -122,8 +123,9 @@ jobs:
       # SDK is. Installed explicitly rather than relying on the runner image having one:
       # the image does ship Rust today, and a leg that silently stopped producing AVIF
       # because that changed would pass every check in this file.
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
+          toolchain: stable
           targets: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
 
       # The tag says what the build calls itself. Everything downstream reads this: the
@@ -334,7 +336,7 @@ jobs:
           fi
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ steps.notes.outputs.tag }}
           name: ${{ steps.notes.outputs.tag }}
