@@ -40,9 +40,7 @@ public sealed class CaptureImageFormatTests
         Assert.IsTrue(CaptureImageFormat.Jpeg.IsLossy());
         Assert.IsTrue(CaptureImageFormat.Heic.IsLossy());
 
-        // WebP and AVIF both have a lossless mode and macshot asks for neither, so the
-        // slider reaches them too. Marked lossless either would be a second PNG with a
-        // worse name.
+        // WebP is lossless only at the top of the slider, so the slider reaches it too.
         Assert.IsTrue(CaptureImageFormat.Webp.IsLossy());
         Assert.IsTrue(CaptureImageFormat.Avif.IsLossy());
     }

@@ -47,7 +47,8 @@ internal static class WebpEncoder
     public static bool IsAvailable => Loaded.Value;
 
     /// <summary>
-    /// The capture as WebP bytes at the given quality.
+    /// The capture as WebP bytes at the given quality. At
+    /// <see cref="CaptureSettings.MaxQuality"/> it is lossless, where the Mac app stays lossy.
     /// </summary>
     /// <exception cref="InvalidOperationException">
     /// When libwebp declines the picture. The one predictable cause is size: WebP cannot
@@ -66,9 +67,17 @@ internal static class WebpEncoder
         // no use for. The cut-out Remove Background produces is the exception, and its
         // alpha is straight rather than premultiplied, which is what libwebp expects.
         IntPtr encoded;
-        var size = frame.HasAlpha
-            ? WebPEncodeBGRA(frame.BgraPixels, frame.Width, frame.Height, frame.Width * 4, factor, out encoded)
-            : WebPEncodeBGR(WithoutAlpha(frame), frame.Width, frame.Height, frame.Width * 3, factor, out encoded);
+        var size = (frame.HasAlpha, Lossless: factor == CaptureSettings.MaxQuality) switch
+        {
+            (true, true) => WebPEncodeLosslessBGRA(
+                frame.BgraPixels, frame.Width, frame.Height, frame.Width * 4, out encoded),
+            (true, false) => WebPEncodeBGRA(
+                frame.BgraPixels, frame.Width, frame.Height, frame.Width * 4, factor, out encoded),
+            (false, true) => WebPEncodeLosslessBGR(
+                WithoutAlpha(frame), frame.Width, frame.Height, frame.Width * 3, out encoded),
+            (false, false) => WebPEncodeBGR(
+                WithoutAlpha(frame), frame.Width, frame.Height, frame.Width * 3, factor, out encoded),
+        };
 
         if (encoded == IntPtr.Zero || size == UIntPtr.Zero)
         {
@@ -138,6 +147,14 @@ internal static class WebpEncoder
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern UIntPtr WebPEncodeBGRA(
         byte[] bgra, int width, int height, int stride, float qualityFactor, out IntPtr output);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr WebPEncodeLosslessBGR(
+        byte[] bgr, int width, int height, int stride, out IntPtr output);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern UIntPtr WebPEncodeLosslessBGRA(
+        byte[] bgra, int width, int height, int stride, out IntPtr output);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     private static extern void WebPFree(IntPtr pointer);

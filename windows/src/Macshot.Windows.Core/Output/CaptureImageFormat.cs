@@ -77,11 +77,8 @@ public static class CaptureImageFormatExtensions
 
     /// <summary>True when <see cref="CaptureSettings.Quality"/> affects the output.</summary>
     /// <remarks>
-    /// WebP and AVIF both count. Each has a lossless mode and macshot asks for neither —
-    /// the Mac app encodes WebP at <c>quality * 100</c> through libwebp's lossy path
-    /// (<c>ImageEncoder.swift:202</c>) and hands AVIF the same factor as ImageIO's lossy
-    /// quality, and a format that ignored the quality slider would be a second lossless
-    /// format sitting beside PNG rather than the small one someone picked it to get.
+    /// WebP and AVIF both count, though WebP is lossless at
+    /// <see cref="CaptureSettings.MaxQuality"/>: below it the slider still decides the size.
     /// </remarks>
     public static bool IsLossy(this CaptureImageFormat format) =>
         format is CaptureImageFormat.Jpeg

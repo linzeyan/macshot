@@ -557,7 +557,8 @@ start the macOS pipeline on `main`, and vice versa.
   `graphicsCaptureWithoutBorder`, which the documentation says a package needs before
   Windows will let it drop the capture border: expect a packaged build to be refused and to
   record displays the Windows 10 way. Unmeasured. See Releasing.
-- Save formats match macOS: PNG, JPEG, HEIC, WebP and AVIF. WIC writes neither WebP nor
+- Save formats match macOS: PNG, JPEG, HEIC, WebP and AVIF. One difference, by decision:
+  WebP at quality 100 is lossless here and lossy on macOS. WIC writes neither WebP nor
   AVIF — its support for both is a decoder — so each has its own encoder beside the app.
   WebP is libwebp, carried per architecture from `Imazen.WebP.NativeRuntime.win-*` and
   called through `Services/WebpEncoder.cs`. AVIF is `windows/native/macshot-avif`, a Rust
